@@ -1,0 +1,36 @@
+<launch>
+  <!-- Only start when no UWB reader/transport already runs. No sensor startup. -->
+  <arg name="port" default="/dev/serial/by-path/platform-3610000.xhci-usb-0:2.1:1.0-port0"/>
+  <arg name="run_dir"/>
+  <arg name="duration_s" default="600"/>
+  <arg name="imu_timeshare_path" default="$(env HOME)/timeshare_imu"/>
+  <arg name="start_transport" default="false"/>
+  <arg name="start_backend_diagnostics" default="false"/>
+  <group ns="uwb3_validation">
+    <param name="rtk_backend/uwb_factor_backend_en" value="false"/>
+    <param name="rtk_backend/uwb_diagnostics_en" value="true"/>
+    <param name="rtk_backend/enable" value="false"/>
+    <param name="rtk_backend/output_directory" value="$(arg run_dir)/backend"/>
+    <param name="rtk_backend/status_topic" value="/uwb/backend_diagnostics"/>
+    <param name="uwb/input_mode" value="external_topic"/>
+    <param name="uwb/audit_directory" value="$(arg run_dir)"/>
+    <node pkg="uwb_serial_driver" type="uwb3_topic_audit.py" name="topic_audit" output="screen">
+      <param name="run_dir" value="$(arg run_dir)"/>
+    </node>
+    <node if="$(arg start_transport)" pkg="fast_livo" type="uwb_transport_node" name="uwb_transport" output="screen"/>
+    <node if="$(arg start_backend_diagnostics)" pkg="fast_livo" type="rtk_fixed_lag_backend_node" name="backend_diagnostics" output="screen"/>
+    <node pkg="uwb_serial_driver" type="uwb_serial_node.py" name="serial" output="screen" required="true">
+      <param name="source" value="serial"/>
+      <param name="parser_mode" value="uwb3"/>
+      <param name="port" value="$(arg port)"/>
+      <param name="baud" value="115200"/>
+      <param name="dtr" value="true"/>
+      <param name="rts" value="false"/>
+      <param name="timestamp_mode" value="livox_imu_anchor"/>
+      <param name="imu_timeshare_path" value="$(arg imu_timeshare_path)"/>
+      <param name="time_offset_s" value="0.0"/>
+      <param name="uwb3_run_dir" value="$(arg run_dir)/serial"/>
+      <param name="uwb3_duration_s" value="$(arg duration_s)"/>
+    </node>
+  </group>
+</launch>

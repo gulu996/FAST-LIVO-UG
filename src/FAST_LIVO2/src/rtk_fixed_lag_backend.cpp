@@ -1,4 +1,6 @@
+#include <diagnostic_msgs/DiagnosticArray.h>
 #include "rtk_fixed_lag_backend.h"
+#include <ros/serialization.h>
 #include "gnss_fusion_policy.h"
 
 #include <geometry_msgs/PoseStamped.h>
@@ -202,6 +204,15 @@ RtkFixedLagBackend::RtkFixedLagBackend(ros::NodeHandle &nh) {
   config_.enable = config_.enable &&
                    (gnss_factor_enabled_ || config_.uwb_factor_backend_en);
   if (!config_.enable) {
+    if (config_.uwb_diagnostics_en) {
+      initializeResultFiles();
+      uwb_range_subscriber_ = nh.subscribe(config_.uwb_range_topic, 500,
+          &RtkFixedLagBackend::uwbRangeCallback, this);
+      status_publisher_ = nh.advertise<fast_livo::RtkBackendStatus>(config_.status_topic, 10, true);
+      flush_timer_ = nh.createTimer(ros::Duration(config_.flush_interval_s),
+          &RtkFixedLagBackend::flushTimerCallback, this);
+      ROS_INFO("[RTK_BACKEND] UWB diagnostic ingress only; optimizer disabled.");
+    }
     ROS_INFO("[RTK_BACKEND] Disabled: neither GNSS nor UWB factors are enabled.");
     return;
   }
@@ -301,7 +312,7 @@ RtkFixedLagBackend::RtkFixedLagBackend(ros::NodeHandle &nh) {
 }
 
 RtkFixedLagBackend::~RtkFixedLagBackend() {
-  if (!config_.enable) return;
+  if (!config_.enable && !config_.uwb_diagnostics_en) return;
   FileBatch batch;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -545,6 +556,8 @@ void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
                config_.uwb_initial_prior_rotation_sigma_rad);
   params.param("uwb_factor_backend_en", config_.uwb_factor_backend_en,
                config_.uwb_factor_backend_en);
+  params.param("uwb_diagnostics_en", config_.uwb_diagnostics_en,
+               config_.uwb_diagnostics_en);
   params.param("uwb_range_topic", config_.uwb_range_topic,
                config_.uwb_range_topic);
   params.param("uwb_association_max_dt_s",
@@ -613,6 +626,7 @@ void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
   config_.result_pose_lever_arm_body_m = gtsam::Point3(
       result_lever_arm[0], result_lever_arm[1], result_lever_arm[2]);
 
+  nh.param("uwb/allow_simulated", config_.uwb_allow_simulated, false);
   nh.param("uwb/time_offset_s", config_.uwb_time_offset_s,
            config_.uwb_time_offset_s);
   nh.param("uwb/range_noise_m", config_.uwb_range_sigma_m,
@@ -800,7 +814,7 @@ void RtkFixedLagBackend::setupRos(ros::NodeHandle &nh) {
         config_.gnss_status_topic, 200,
         &RtkFixedLagBackend::gnssStatusCallback, this);
   }
-  if (config_.uwb_factor_backend_en) {
+  if (config_.uwb_factor_backend_en || config_.uwb_diagnostics_en) {
     uwb_range_subscriber_ = nh.subscribe(
         config_.uwb_range_topic, 500,
         &RtkFixedLagBackend::uwbRangeCallback, this);
@@ -813,6 +827,7 @@ void RtkFixedLagBackend::setupRos(ros::NodeHandle &nh) {
       config_.map_to_odom_topic, 20);
   status_publisher_ =
       nh.advertise<fast_livo::RtkBackendStatus>(config_.status_topic, 10, true);
+  quality_publisher_ = nh.advertise<diagnostic_msgs::DiagnosticArray>("/diagnostics", 10, true);
   tf_broadcaster_.reset(new tf::TransformBroadcaster());
   status_timer_ = nh.createTimer(ros::Duration(config_.log_interval_s),
                                  &RtkFixedLagBackend::statusTimerCallback,
@@ -893,7 +908,10 @@ void RtkFixedLagBackend::initializeResultFiles() {
            "robust_weight,associated_key,association_dt_s,decision,reason,"
            "active_anchor_count,geometry_eigenvalue_0,"
            "geometry_eigenvalue_1,geometry_eigenvalue_2,geometry_rank,"
-           "geometry_condition,source_format,measurement_uid\n";
+           "geometry_condition,source_format,measurement_uid,device_segment,"
+           "device_session,sequence,measure_us,report_us,distance_m,device_valid,"
+           "time_valid,quality_valid,timestamp_uncertainty_ns,mapping_state,"
+           "host_measure_monotonic_ns,anchor_epoch,transport_hex\n";
     status_csv_stream_
         << "wall_time,ros_time,latest_sensor_stamp,initialized,"
            "alignment_ready,active_states,active_factors,active_livo_factors,"
@@ -1142,6 +1160,7 @@ void RtkFixedLagBackend::rawOdomCallback(
     if (!poseIsFinite(sample.pose)) {
       throw std::invalid_argument("raw odometry pose contains NaN/Inf");
     }
+    quality_last_raw_arrival_ = ros::WallTime::now();
     last_raw_odom_stamp_ns_ = stamp_ns;
     ++raw_odom_published_;
     newest_sensor_stamp_ = std::max(newest_sensor_stamp_, sample.stamp);
@@ -1172,6 +1191,8 @@ void RtkFixedLagBackend::gnssStatusCallback(
   ++gnss_received_;
   const bool quality_enabled = gnssQualityAccepted(message->filtered_quality);
   const bool usable = message->accepted && quality_enabled;
+  quality_.status(message->header.stamp.toSec(), usable, message->raw_quality,
+                  message->filtered_quality);
   if (!usable || message->raw_quality != fast_livo::GnssStatus::RTK_FIXED)
     gnss_reacquisition_candidate_count_ = 0;
   if (!usable) {
@@ -1403,14 +1424,15 @@ void RtkFixedLagBackend::gnssOdomCallback(
 
 void RtkFixedLagBackend::uwbRangeCallback(
     const uwb_serial_driver::UwbRangeArrayConstPtr &message) {
-  if (!config_.uwb_factor_backend_en) return;
+  if (!config_.uwb_factor_backend_en && !config_.uwb_diagnostics_en) return;
   std::lock_guard<std::mutex> lock(state_mutex_);
 
   for (const auto &range : message->ranges) {
     UwbMeasurement measurement;
     measurement.raw_stamp = message->header.stamp;
     measurement.aligned_stamp = message->header.stamp;
-    if (!measurement.aligned_stamp.isZero() &&
+    const bool uwb3 = uwb3_contract::isUwb3(*message, range);
+    if (!uwb3 && !measurement.aligned_stamp.isZero() &&
         std::isfinite(config_.uwb_time_offset_s)) {
       measurement.aligned_stamp += ros::Duration(config_.uwb_time_offset_s);
     }
@@ -1420,14 +1442,45 @@ void RtkFixedLagBackend::uwbRangeCallback(
         (message->round_sequence << 16) |
         static_cast<std::uint64_t>(range.anchor_id);
     measurement.source_format = range.source_format;
+    measurement.transport = *message;
+    measurement.transport.ranges = {range};
     ++uwb_received_;
     ++uwb_anchor_statistics_[measurement.anchor_id].received;
+
+    if (uwb_ingress::simulated(*message) && !config_.uwb_allow_simulated) {
+      rejectUwb("SIMULATED_DISABLED", &measurement); continue;
+    }
+    if (uwb3) {
+      // distance_m already includes the vendor's correction. Never subtract
+      // legacy anchor bias, and never apply legacy time_offset_s here.
+      measurement.raw_range_m = range.raw_distance_m;
+      measurement.range_bias_m = 0.0;
+      measurement.corrected_range_m = range.distance_m;
+      const auto key = uwb3_contract::eventKey(range);
+      std::string reason = uwb3_contract::rejection(*message, range);
+      if (!seen_uwb3_events_.insert(key).second) reason = "DUPLICATE_EVENT";
+      else {
+        uwb3_event_order_.push_back(key);
+        if (uwb3_event_order_.size() > 4096) {
+          seen_uwb3_events_.erase(uwb3_event_order_.front());
+          uwb3_event_order_.pop_front();
+        }
+      }
+      if (reason.empty() && !config_.uwb_factor_backend_en) reason = "UWB_BACKEND_DISABLED";
+      if (!reason.empty()) {
+        rejectUwb(reason, &measurement);
+        continue;
+      }
+    } else if (!config_.uwb_factor_backend_en) {
+      rejectUwb("UWB_BACKEND_DISABLED", &measurement);
+      continue;
+    }
 
     if (message->header.stamp.isZero() ||
         !std::isfinite(message->header.stamp.toSec()) ||
         !std::isfinite(measurement.aligned_stamp.toSec()) ||
         measurement.aligned_stamp.toSec() <= 0.0 ||
-        !std::isfinite(measurement.raw_range_m) || !range.valid) {
+        (!uwb3 && !std::isfinite(measurement.raw_range_m)) || !range.valid) {
       rejectUwb(kUwbInvalid, &measurement);
       continue;
     }
@@ -1443,11 +1496,12 @@ void RtkFixedLagBackend::uwbRangeCallback(
       continue;
     }
 
-    measurement.range_bias_m = anchor->second.range_bias_m;
-    measurement.corrected_range_m =
-        measurement.raw_range_m - measurement.range_bias_m;
-    if (measurement.raw_range_m < config_.uwb_min_range_m ||
-        measurement.raw_range_m > config_.uwb_max_range_m ||
+    if (!uwb3) {
+      measurement.range_bias_m = anchor->second.range_bias_m;
+      measurement.corrected_range_m = measurement.raw_range_m - measurement.range_bias_m;
+    }
+    if ((!uwb3 && (measurement.raw_range_m < config_.uwb_min_range_m ||
+        measurement.raw_range_m > config_.uwb_max_range_m)) ||
         !std::isfinite(measurement.corrected_range_m) ||
         measurement.corrected_range_m < config_.uwb_min_range_m ||
         measurement.corrected_range_m > config_.uwb_max_range_m) {
@@ -1457,15 +1511,23 @@ void RtkFixedLagBackend::uwbRangeCallback(
 
     const std::int64_t stamp_ns =
         stampNanoseconds(measurement.aligned_stamp);
-    const auto previous = last_enqueued_uwb_stamp_ns_.find(
-        measurement.anchor_id);
-    if (previous != last_enqueued_uwb_stamp_ns_.end() &&
-        stamp_ns <= previous->second) {
-      rejectUwb(stamp_ns == previous->second ? kUwbDuplicate : kUwbStale,
-                &measurement);
-      continue;
+    if (!uwb3) {
+      const auto event = uwb_ingress::eventKey(*message, range);
+      if (!seen_generic_uwb_events_.insert(event).second) {
+        rejectUwb(kUwbDuplicate, &measurement); continue;
+      }
+      generic_uwb_event_order_.push_back(event);
+      // ponytail: bounded recent IDs; addUwbFactor still enforces per-anchor committed time.
+      if (generic_uwb_event_order_.size() > 4096) {
+        seen_generic_uwb_events_.erase(generic_uwb_event_order_.front()); generic_uwb_event_order_.pop_front();
+      }
     }
-    last_enqueued_uwb_stamp_ns_[measurement.anchor_id] = stamp_ns;
+    const bool pending_duplicate = std::any_of(pending_uwb_.begin(), pending_uwb_.end(),
+        [&](const UwbMeasurement &p) { return p.anchor_id == measurement.anchor_id &&
+                                             p.aligned_stamp == measurement.aligned_stamp; });
+    if (pending_duplicate) { rejectUwb(kUwbDuplicate, &measurement); continue; }
+    // Do not advance a per-anchor high-water mark before committing a factor:
+    // future/early-arriving events must not poison sorting of valid earlier events.
     ++uwb_parsed_;
     newest_sensor_stamp_ =
         std::max(newest_sensor_stamp_, measurement.aligned_stamp);
@@ -1785,13 +1847,13 @@ bool RtkFixedLagBackend::tryFinishAlignment() {
   transitionPendingGnssAfterAlignment(
       alignment_last_used_gnss_stamp_ns_);
   std::ostringstream detail;
-  detail << "yaw_deg=" << candidate.yaw_rad * kRadToDeg
+  detail << std::setprecision(17) << "yaw_deg=" << candidate.yaw_rad * kRadToDeg
          << " translation=[" << candidate.translation.transpose() << "]"
          << " rmse=" << candidate.rmse_m
          << " pairs=" << candidate.pair_count
          << " baseline=" << candidate.baseline_m
          << " last_used_alignment_gnss_stamp_ns="
-         << alignment_last_used_gnss_stamp_ns_;
+         << alignment_last_used_gnss_stamp_ns_ << " precision=17";
   queueTextEvent("ALIGNMENT_SUCCESS", detail.str());
   ROS_INFO_STREAM("[RTK_BACKEND_ALIGNMENT] ready=1 " << detail.str());
   return true;
@@ -1861,6 +1923,9 @@ bool RtkFixedLagBackend::initializeGraph(const RawOdomSample &sample) {
   ++total_nodes_created_;
   if (config_.livo_gravity_consistency_en) ++gravity_factor_count_;
   initialized_ = true;
+  ++quality_graph_epoch_;
+  queueTextEvent("QUALITY_GRAPH_EPOCH", "epoch=" + std::to_string(quality_graph_epoch_) +
+                 " cause=initialization automatic_replacement=disabled");
   queueTextEvent("NODE_CREATED", "id=0 type=prior");
   if (config_.uwb_factor_backend_en)
     queueTextEvent(
@@ -2207,6 +2272,7 @@ bool RtkFixedLagBackend::addGnssFactor(
     return false;
   }
 
+  quality_.factor(measurement.stamp.toSec(), true, "ACCEPTED");
   ++gnss_accepted_;
   ++gnss_factor_count_;
   if (reacquisition_confirmed) {
@@ -2293,6 +2359,13 @@ void RtkFixedLagBackend::insertPendingUwb(
         return stamp < pending.aligned_stamp;
       });
   pending_uwb_.insert(insertion, measurement);
+  // Bound the queue even before alignment or graph initialization.
+  const std::size_t maximum_pending =
+      static_cast<std::size_t>(config_.max_active_states) * 20;
+  while (pending_uwb_.size() > maximum_pending) {
+    rejectUwb("QUEUE_OVERFLOW", &pending_uwb_.front());
+    pending_uwb_.pop_front();
+  }
 }
 
 void RtkFixedLagBackend::processPendingUwb() {
@@ -2368,13 +2441,6 @@ void RtkFixedLagBackend::processPendingUwb() {
     const bool factor_added = addUwbFactor(*measurement, *keyframe);
     if (factor_added || node_created) refreshEstimateAndPublish();
     measurement = pending_uwb_.erase(measurement);
-  }
-
-  const std::size_t maximum_pending =
-      static_cast<std::size_t>(config_.max_active_states) * 20;
-  while (pending_uwb_.size() > maximum_pending) {
-    rejectUwb(kUwbStale, &pending_uwb_.front());
-    pending_uwb_.pop_front();
   }
 }
 
@@ -2678,23 +2744,23 @@ void RtkFixedLagBackend::refreshEstimateAndPublish(bool publish_current) {
   }
   optimized_path_publisher_.publish(path);
 
+  const gtsam::Pose3 map_to_odom = current.optimized_pose.compose(current.raw_pose.inverse());
+  const geometry_msgs::Pose map_to_odom_pose = poseToMessage(map_to_odom);
+  geometry_msgs::TransformStamped transform;
+  transform.header.stamp = current.stamp;
+  transform.header.frame_id = config_.frame_id;
+  transform.child_frame_id = config_.odom_frame_id;
+  transform.transform.translation.x = map_to_odom_pose.position.x;
+  transform.transform.translation.y = map_to_odom_pose.position.y;
+  transform.transform.translation.z = map_to_odom_pose.position.z;
+  transform.transform.rotation = map_to_odom_pose.orientation;
+  // Like optimized_odom, the correction topic carries same-stamp estimate revisions.
+  // TF retains one monotonic publication per stamp to avoid repeated-data warnings.
+  map_to_odom_publisher_.publish(transform);
   const std::int64_t optimized_stamp_ns = stampNanoseconds(current.stamp);
   if (last_tf_stamp_ns_ >= 0 && optimized_stamp_ns <= last_tf_stamp_ns_) {
     ++tf_duplicate_skipped_;
   } else {
-    const gtsam::Pose3 map_to_odom =
-        current.optimized_pose.compose(current.raw_pose.inverse());
-    const geometry_msgs::Pose map_to_odom_pose = poseToMessage(map_to_odom);
-    geometry_msgs::TransformStamped transform;
-    transform.header.stamp = current.stamp;
-    transform.header.frame_id = config_.frame_id;
-    transform.child_frame_id = config_.odom_frame_id;
-    transform.transform.translation.x = map_to_odom_pose.position.x;
-    transform.transform.translation.y = map_to_odom_pose.position.y;
-    transform.transform.translation.z = map_to_odom_pose.position.z;
-    transform.transform.rotation = map_to_odom_pose.orientation;
-    map_to_odom_publisher_.publish(transform);
-
     tf::Transform tf_transform;
     tf_transform.setOrigin(tf::Vector3(map_to_odom.x(), map_to_odom.y(),
                                        map_to_odom.z()));
@@ -2773,6 +2839,9 @@ void RtkFixedLagBackend::pruneRawOdomBuffer() {
 void RtkFixedLagBackend::rejectGnss(const std::string &reason,
                                     double residual_m, double nis,
                                     const ros::Time *measurement_stamp) {
+  if (measurement_stamp && (reason == "GNSS_RESIDUAL_TOO_LARGE" ||
+                            reason == "GNSS_NIS_TOO_LARGE"))
+    quality_.factor(measurement_stamp->toSec(), false, reason);
   ++gnss_rejected_;
   if (reason == kGnssTooOldForBuffer) {
     ++gnss_too_old_;
@@ -2827,12 +2896,15 @@ void RtkFixedLagBackend::rejectUwb(
     double association_dt_s, std::int64_t associated_key) {
   ++uwb_rejected_;
   if (measurement) ++uwb_anchor_statistics_[measurement->anchor_id].rejected;
-  if (reason == kUwbInvalid || reason == kUwbUnknownAnchor ||
-      reason == "INVALID_INNOVATION_COVARIANCE")
+  if (reason == "SIMULATED_DISABLED" || reason == kUwbInvalid || reason == kUwbUnknownAnchor ||
+      reason == "INVALID_INNOVATION_COVARIANCE" || reason == "INVALID_UWB3_RANGE" ||
+      reason == "INVALID_UWB3_TIMESTAMP" || reason == "PROTOCOL_MISMATCH" ||
+      reason.rfind("TIME_MAPPING_", 0) == 0)
     ++uwb_invalid_rejected_;
-  else if (reason == kUwbStale)
+  else if (reason == "QUEUE_OVERFLOW" || reason == kUwbStale || reason == "STALE_OR_CONFLICTING_EVENT" ||
+           reason == "STALE_UWB3_MEASUREMENT")
     ++uwb_stale_rejected_;
-  else if (reason == kUwbDuplicate)
+  else if (reason == kUwbDuplicate || reason == "DUPLICATE_EVENT")
     ++uwb_duplicate_rejected_;
   else if (reason == kUwbAssociationTooFar ||
            reason == kInterpolationGapTooLarge ||
@@ -2891,6 +2963,7 @@ std::uint64_t RtkFixedLagBackend::gnssSilentDropCount() const {
 void RtkFixedLagBackend::statusTimerCallback(const ros::TimerEvent &) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   publishStatus();
+  publishLocalizationQuality();
   queueStatusCsv();
   ROS_INFO_STREAM_THROTTLE(
       config_.log_interval_s,
@@ -2935,8 +3008,116 @@ void RtkFixedLagBackend::flushTimerCallback(const ros::TimerEvent &) {
   writeFileBatch(batch, true);
 }
 
+void RtkFixedLagBackend::publishLocalizationQuality() {
+  if (!quality_publisher_) return;
+  const double now = newest_sensor_stamp_.toSec();
+  unsigned fresh_anchors = 0;
+  gtsam::Matrix3 rays = gtsam::Matrix3::Zero();
+  std::ostringstream anchor_evidence;
+  for (const auto &entry : last_added_uwb_stamp_ns_) {
+    const double stamp = static_cast<double>(entry.second) / 1e9;
+    anchor_evidence << entry.first << ":" << std::setprecision(15) << stamp << ";";
+    const auto anchor = config_.uwb_anchors.find(entry.first);
+    if (!LocalizationQuality::fresh(now, stamp, LocalizationQuality::kFreshUwbS) ||
+        anchor == config_.uwb_anchors.end() || keyframes_.empty()) continue;
+    ++fresh_anchors;
+    const gtsam::Vector3 delta = keyframes_.back().optimized_pose.transformFrom(
+        config_.uwb_tag_lever_arm_body_m) - anchor->second.position;
+    if (delta.norm() > 1e-9) {
+      const gtsam::Vector3 ray = delta.normalized();
+      rays += ray * ray.transpose();
+    }
+  }
+  const Eigen::SelfAdjointEigenSolver<gtsam::Matrix3> eig(rays);
+  const double ratio = eig.info() == Eigen::Success && eig.eigenvalues()(2) > 1e-9
+      ? eig.eigenvalues()(1) / eig.eigenvalues()(2) : 0.0;
+  // Diagnostic only: a ratio below .01 means a second singular value below .1
+  // of the first. Two ranges never establish instantaneous full 3D observability.
+  const bool degenerate = fresh_anchors >= 2 && ratio < 0.01;
+  const bool healthy = initialized_ && !backend_halted_ && backend_error_.empty();
+  const double host_raw_age = quality_last_raw_arrival_.isZero() ? -1.0 :
+      (ros::WallTime::now() - quality_last_raw_arrival_).toSec();
+  const std::string observation = quality_.observationState(
+      now, gnss_factor_enabled_, config_.uwb_factor_backend_en, fresh_anchors,
+      degenerate, uwb_factor_count_ > 0);
+  diagnostic_msgs::DiagnosticArray array;
+  array.header.stamp = ros::Time::now();
+  array.header.frame_id = config_.frame_id;
+  auto status = [&](const std::string &name, unsigned level, const std::string &message) {
+    diagnostic_msgs::DiagnosticStatus value;
+    value.name = ros::this_node::getName() + "/" + config_.status_topic + "/" + name;
+    value.hardware_id = "software_backend_no_hardware_attestation";
+    value.level = level;
+    value.message = message;
+    return value;
+  };
+  auto add = [](diagnostic_msgs::DiagnosticStatus &s, const std::string &key, const auto &value) {
+    diagnostic_msgs::KeyValue entry;
+    entry.key = key;
+    std::ostringstream text;
+    text << std::setprecision(17) << value;
+    entry.value = text.str();
+    s.values.push_back(entry);
+  };
+  auto optimizer = status("optimizer", healthy ? 0 : initialized_ ? 2 : 1,
+      healthy ? "RUNNING_NOT_AN_ACCURACY_CERTIFICATE" : "NOT_READY_OR_BACKEND_ERROR");
+  add(optimizer, "healthy", healthy);
+  add(optimizer, "backend_error", backend_error_);
+  add(optimizer, "graph_epoch", quality_graph_epoch_);
+  add(optimizer, "host_raw_arrival_age_s", host_raw_age);
+  add(optimizer, "host_raw_stream_stalled_2s", host_raw_age < 0 || host_raw_age > 2.0);
+  array.status.push_back(optimizer);
+  auto observations = status("observations", observation == "NO_DETECTED_OBSERVATION_CONFLICT" ? 0 : 1, observation);
+  add(observations, "sensor_watermark_s", now);
+  add(observations, "evidence_clock", "measurement stamps; max received sensor time watermark; host age separate");
+  add(observations, "gnss_status_stamp_s", quality_.status_stamp);
+  add(observations, "gnss_raw_quality", quality_.raw_quality);
+  add(observations, "gnss_filtered_quality", quality_.filtered_quality);
+  add(observations, "gnss_status_usable", quality_.status_usable);
+  add(observations, "gnss_factor_decision_stamp_s", quality_.decision_stamp);
+  add(observations, "gnss_last_factor_accepted", quality_.last_factor_accepted);
+  add(observations, "gnss_last_factor_decision", quality_.decision);
+  add(observations, "gnss_last_accepted_stamp_s", quality_.accepted_stamp);
+  add(observations, "gnss_last_nis", last_gnss_nis_);
+  add(observations, "gnss_last_residual_m", last_gnss_residual_m_);
+  add(observations, "gate_rejection_streak", quality_.rejection_streak);
+  add(observations, "persistent_conflict_latched", quality_.persistent_conflict);
+  add(observations, "conflict_evidence_stamp_s", quality_.conflict_evidence_stamp);
+  add(observations, "fresh_accepted_uwb_anchors", fresh_anchors);
+  add(observations, "uwb_last_accepted_measurement_stamps", anchor_evidence.str());
+  add(observations, "uwb_instantaneous_second_first_eigen_ratio", ratio);
+  add(observations, "uwb_geometry_degenerate", degenerate);
+  add(observations, "uwb_geometry_scope", "fresh accepted anchors at latest optimized pose; not full-window observability");
+  add(observations, "active_gnss_factors", active_gnss_factors_);
+  add(observations, "active_uwb_factors", active_uwb_factors_);
+  add(observations, "historical_uwb_factors", uwb_factor_count_);
+  add(observations, "marginal_prior_sensor_influence", "UNKNOWN_NOT_CLEARED_BY_ZERO_ACTIVE_FACTORS");
+  add(observations, "old_or_duplicate_quality_evidence_ignored", quality_.ignored_old_evidence);
+  array.status.push_back(observations);
+  auto absolute = status("absolute_position", 1, quality_.persistent_conflict
+      ? "DEGRADED_EXTERNAL_RELOCALIZATION_CONFIRMATION_REQUIRED" : "ABSOLUTE_CREDIBILITY_UNCONFIRMED");
+  add(absolute, "absolute_accuracy_verified", false);
+  add(absolute, "independent_evidence", "NONE; Fixed, low NIS and GNSS-only are not proof");
+  add(absolute, "relocalization_requested", quality_.persistent_conflict);
+  add(absolute, "request_reason", quality_.persistent_conflict
+      ? "persistent position gate conflict; source unknown; historical prior may remain polluted"
+      : "no persistent conflict detected; independent absolute verification still absent");
+  add(absolute, "automatic_graph_replacement", "DISABLED_NO_PRODUCTION_PATH");
+  add(absolute, "automatic_anchor_isolation", "NONE_DIAGNOSTIC_ONLY");
+  add(absolute, "legacy_gnss_residual_reacquisition_enabled", config_.gnss_reacquisition_en);
+  add(absolute, "legacy_reacquisition_scope", "optional existing absolute-residual bypass only; not graph replacement or trust recovery");
+  array.status.push_back(absolute);
+  quality_publisher_.publish(array);
+  const std::string report = observation + ";" + absolute.message;
+  if (report != quality_last_report_) {
+    queueTextEvent("LOCALIZATION_QUALITY_TRANSITION", "sensor_stamp=" +
+        std::to_string(now) + " epoch=" + std::to_string(quality_graph_epoch_) + " " + report);
+    quality_last_report_ = report;
+  }
+}
+
 void RtkFixedLagBackend::publishStatus() {
-  if (!config_.enable) return;
+  if ((!config_.enable && !config_.uwb_diagnostics_en) || !status_publisher_) return;
   fast_livo::RtkBackendStatus status;
   status.header.stamp = newest_sensor_stamp_;
   status.header.frame_id = config_.frame_id;
@@ -3123,6 +3304,21 @@ void RtkFixedLagBackend::queueUwbMeasurement(
        << uwb_geometry_condition_ << ","
        << csvField(measurement.source_format) << ","
        << measurement.measurement_uid;
+  const auto &transport = measurement.transport;
+  const uwb_serial_driver::UwbRange wire = transport.ranges.empty()
+      ? uwb_serial_driver::UwbRange() : transport.ranges.front();
+  line << "," << wire.device_segment << "," << wire.device_session
+       << "," << wire.sequence << "," << wire.measure_us << "," << wire.report_us
+       << "," << wire.distance_m << "," << static_cast<unsigned>(wire.device_valid)
+       << "," << static_cast<unsigned>(wire.time_valid)
+       << "," << static_cast<unsigned>(wire.quality_valid) << "," << transport.timestamp_uncertainty_ns
+       << "," << csvField(transport.mapping_state) << "," << transport.host_measure_monotonic_ns
+       << "," << transport.anchor_epoch << ",";
+  std::vector<std::uint8_t> bytes(ros::serialization::serializationLength(transport));
+  ros::serialization::OStream stream(bytes.data(), bytes.size());
+  ros::serialization::serialize(stream, transport);
+  const char *digits = "0123456789abcdef";
+  for (const auto byte : bytes) line << digits[byte >> 4] << digits[byte & 15];
   pending_file_batch_.uwb_lines.push_back(line.str());
 }
 

@@ -17,6 +17,8 @@
   <author email="zhangji@cmu.edu">Ji Zhang</author>
   
   <buildtool_depend>catkin</buildtool_depend>
+  <build_depend>diagnostic_msgs</build_depend>
+  <run_depend>diagnostic_msgs</run_depend>
   <build_depend>geometry_msgs</build_depend>
   <build_depend>gnss_comm</build_depend>
   <build_depend>gnss_serial_driver</build_depend>

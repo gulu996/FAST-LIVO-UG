@@ -3,7 +3,9 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+from .uwb3 import Uwb3Event, Uwb3Parser
 
 
 @dataclass
@@ -57,6 +59,11 @@ class UwbParser:
         self.range_bias: Dict[int, float] = dict(range_bias or {})
         self.min_range_m = min_range_m
         self.max_range_m = max_range_m
+        self._uwb3 = Uwb3Parser() if parser_mode == "uwb3" else None
+
+    def reset_connection(self):
+        if self._uwb3 is not None:
+            self._uwb3.reset_connection()
 
     def make_range(self, anchor_id, raw, source, diag=-1):
         scaled = raw * self.range_scale
@@ -82,14 +89,24 @@ class UwbParser:
         except ValueError:
             return None
 
-    def parse(self, line: str) -> List[ParsedRange]:
-        """Parse legacy one-line modes.
+    def parse(self, line: Union[str, bytes]) -> Union[List[ParsedRange], Uwb3Event]:
+        """Parse an explicitly selected protocol.
+
+        uwb3 requires original bytes and returns an event, including failures
+        and startup info. It never calls make_range or the legacy filters.
 
         distance_round5 is deliberately handled only by
         DistanceRoundAssembler so a caller cannot accidentally publish a
         partial hardware round.
         """
+        if self.parser_mode == "uwb3":
+            return self._uwb3.parse(line)
+        # Do not decode UWB3 bytes into the legacy text parsing path.
+        if not isinstance(line, str):
+            raise TypeError("legacy parser modes require str; uwb3 requires bytes")
         line = line.strip()
+        if line.startswith("$UWB3"):
+            return []
         if not line or self.uwbdbg_pattern.match(line) or self.twr_pattern.match(line):
             return []
         if self.parser_mode == "distance_round5":
@@ -149,6 +166,8 @@ class DistanceRoundAssembler:
     def __init__(self, parser: UwbParser, lines_per_round=5,
                  round_timeout_s=2.0,
                  round_timestamp_policy="first_distance_line"):
+        if parser.parser_mode == "uwb3":
+            raise ValueError("uwb3 cannot use DistanceRoundAssembler")
         if int(lines_per_round) <= 0:
             raise ValueError("distance_lines_per_round must be positive")
         if float(round_timeout_s) <= 0.0:

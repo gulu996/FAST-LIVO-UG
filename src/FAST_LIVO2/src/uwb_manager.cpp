@@ -3,6 +3,7 @@ This file is part of FAST-LIVO2: Fast, Direct LiDAR-Inertial-Visual Odometry.
 */
 
 #include "uwb_manager.h"
+#include "uwb3_contract.h"
 #include "gnss_fusion_policy.h"
 
 #include <Eigen/Dense>
@@ -269,6 +270,12 @@ bool UwbManager::initialize(ros::NodeHandle &nh, const std::string &save_path)
 {
   if (!loadParameters(nh) || !en_ || input_mode_ == "disabled") return false;
   factor_backend_publisher_ = nh.advertise<uwb_serial_driver::UwbRangeArray>(factor_backend_topic_, 100);
+  diagnostics_publisher_ = nh.advertise<std_msgs::String>("/uwb/manager_status", 10, true);
+  transport_summary_path_ = save_path + "uwb_manager_summary.json";
+  transport_audit_.open(save_path + "uwb_manager_events.csv");
+  if (!transport_audit_) throw std::runtime_error("cannot open UWB transport audit");
+  transport_audit_ << "decision,measurement_time,latest_raw_time,ingress_callback_ros_time,queue_wait_s,anchor,uid,session,sequence,source,device_segment,device_session,device_sequence,time_source,uncertainty_ns,reported_host_receive_time\n";
+  diagnostics_timer_ = nh.createWallTimer(ros::WallDuration(.1), &UwbManager::diagnosticsTick, this);
   raw_log_file_.open(save_path + log_filename_, std::ios::out | std::ios::app);
   update_log_file_.open(save_path + update_log_filename_, std::ios::out | std::ios::app);
   if (input_mode_ == "external_topic") {
@@ -286,9 +293,20 @@ bool UwbManager::initialize(ros::NodeHandle &nh, const std::string &save_path)
 
 void UwbManager::shutdown()
 {
+  external_subscriber_.shutdown();
+  diagnostics_timer_.stop();
   running_.store(false);
   if (read_thread_.joinable()) read_thread_.join();
   closeSerial();
+  {
+    std::lock_guard<std::mutex> lock(measurement_mutex_);
+    for (const auto &m : measurement_queue_) accountLocked("SHUTDOWN_DROP", m);
+    measurement_queue_.clear();
+    if (transport_audit_.is_open()) { transport_audit_.flush(); transport_audit_.close(); }
+  }
+  if (!transport_summary_path_.empty()) {
+    std::ofstream summary(transport_summary_path_); summary << diagnosticsJson() << '\n';
+  }
   {
     std::lock_guard<std::mutex> lock(log_mutex_);
     if (raw_log_file_.is_open())
@@ -309,12 +327,23 @@ bool UwbManager::loadParameters(ros::NodeHandle &nh)
   GnssFusionPolicy policy;
   if (!loadGnssFusionPolicy(nh, policy)) throw std::invalid_argument("invalid fixed-lag fusion configuration");
   nh.param<bool>("rtk_backend/uwb_factor_backend_en", en_, false);
+  bool diagnostics = false;
+  nh.param<bool>("rtk_backend/uwb_diagnostics_en", diagnostics, false);
+  en_ = en_ || diagnostics;
   factor_backend_output_en_ = en_;
   nh.param<std::string>("rtk_backend/uwb_range_topic", factor_backend_topic_, factor_backend_topic_);
   nh.param<std::string>("uwb/input_mode", input_mode_, "internal");
   input_mode_ = toLower(input_mode_);
   if (input_mode_ != "internal" && input_mode_ != "external_topic" && input_mode_ != "disabled")
     throw std::invalid_argument("uwb/input_mode must be internal, external_topic or disabled");
+  if (diagnostics && input_mode_ != "external_topic")
+    throw std::invalid_argument("UWB diagnostics require external_topic; no second serial reader");
+  nh.param<bool>("uwb/allow_simulated", allow_simulated_, false);
+  nh.param<double>("uwb/reorder_hold_s", reorder_hold_s_, 0.0);
+  nh.param<double>("uwb/queue_wait_timeout_s", queue_wait_timeout_s_, 1.0);
+  if (!std::isfinite(reorder_hold_s_) || reorder_hold_s_ < 0 || reorder_hold_s_ > .5 ||
+      !std::isfinite(queue_wait_timeout_s_) || queue_wait_timeout_s_ <= 0)
+    throw std::invalid_argument("invalid UWB bounded-wait parameters");
   nh.param<std::string>("uwb/external_topic", external_topic_, "/uwb/ranges");
   nh.param<std::string>("uwb/source", input_source_, "serial");
   nh.param<std::string>("uwb/serial_port", serial_port_, "/dev/ttyUSB0");
@@ -573,37 +602,46 @@ void UwbManager::externalRangeCallback(
 void UwbManager::ingestExternalRanges(
     const uwb_serial_driver::UwbRangeArray &message)
 {
-  if (input_mode_ != "external_topic" || message.header.stamp.isZero() ||
-      message.timestamp_source == uwb_serial_driver::UwbRangeArray::INVALID ||
-      message.timestamp_uncertainty_ns == 0)
-    return;
-
-  std::vector<UwbRangeMeasurement> measurements;
-  measurements.reserve(message.ranges.size());
-  for (const auto &range : message.ranges)
-  {
-    UwbRangeMeasurement measurement;
-    measurement.anchor_id = range.anchor_id;
-    measurement.raw_range_m = range.raw_range_m;
-    measurement.range_bias_m = range.range_bias_m;
-    measurement.range_m = range.corrected_range_m;
-    measurement.range_valid = range.valid;
-    measurement.range_reject_reason =
-        range.valid ? UwbRejectReason::NONE : UwbRejectReason::INVALID_RANGE_STATUS;
-    measurement.diag = range.diag;
-    measurement.measurement_uid =
-        (message.round_sequence << 16) | static_cast<uint64_t>(range.anchor_id);
-    measurement.source_line = static_cast<size_t>(message.round_sequence);
-    measurement.source_format = "external_topic:" + range.source_format;
-    measurement.stamp = message.header.stamp.toSec();
-    measurements.push_back(measurement);
-  }
-
   std::lock_guard<std::mutex> lock(measurement_mutex_);
-  for (const auto &measurement : measurements)
-    measurement_queue_.push_back(measurement);
-  while (static_cast<int>(measurement_queue_.size()) > max_queue_size_)
-    measurement_queue_.pop_front();
+  if (message.ranges.empty()) ++transport_counts_["EMPTY_MESSAGES"];
+  for (const auto &range : message.ranges) {
+    UwbRangeMeasurement m;
+    m.anchor_id = range.anchor_id; m.raw_range_m = range.raw_range_m;
+    m.range_m = range.corrected_range_m; m.range_bias_m = range.range_bias_m;
+    m.range_valid = range.valid; m.stamp = message.header.stamp.toSec();
+    m.host_arrival_ros = ros::Time::isValid() ? ros::Time::now().toSec() : 0;
+    m.measurement_uid = (message.round_sequence << 16) | range.anchor_id;
+    m.source_format = range.source_format;
+    m.external_message = std::make_shared<uwb_serial_driver::UwbRangeArray>(message);
+    m.external_message->ranges = {range};
+    accountLocked("RECEIVED", m);
+    if (input_mode_ != "external_topic") { accountLocked("WRONG_INPUT_MODE", m); continue; }
+    if (uwb_ingress::simulated(message) && !allow_simulated_) {
+      accountLocked("SIMULATED_DISABLED", m); continue;
+    }
+    // Preserve real UWB3 attempts, including invalid ones, for backend contract diagnostics.
+    if (uwb3_contract::isUwb3(message, range)) {
+      if (range.duplicate) ++transport_counts_["OBSERVED_UWB3_DUPLICATE"];
+      if (factor_backend_output_en_ && factor_backend_publisher_) {
+        factor_backend_publisher_.publish(*m.external_message); accountLocked("FORWARDED", m);
+      } else accountLocked("OUTPUT_DISABLED", m);
+      continue;
+    }
+    if (message.timestamp_source == message.INVALID) {
+      accountLocked("INVALID_TIME_SOURCE", m); continue;
+    }
+    if (message.header.stamp.isZero() || message.timestamp_uncertainty_ns == 0) {
+      accountLocked("INVALID_MEASUREMENT_TIME", m); continue;
+    }
+    const auto key = uwb_ingress::eventKey(message, range);
+    if (!seen_external_.insert(key).second) { accountLocked("DUPLICATE_EVENT", m); continue; }
+    seen_external_order_.push_back(key);
+    // ponytail: bounded recent-event cache; backend timestamp checks remain the final guard.
+    if (seen_external_order_.size() > 4096) {
+      seen_external_.erase(seen_external_order_.front()); seen_external_order_.pop_front();
+    }
+    enqueueLocked(m);
+  }
 }
 
 void UwbManager::readLoop()
@@ -952,6 +990,8 @@ std::vector<UwbRangeMeasurement> UwbManager::takeReplayMeasurements(double curre
           << " start_offset=" << replay_start_offset_s_
           << " uwb_relative_time=" << uwb_relative_time;
       logEventThrottled(current_lidar_stamp, "skip_replay_before_zero", 3.0, "INFO", oss.str());
+      { std::lock_guard<std::mutex> lock(measurement_mutex_);
+        accountLocked("RECEIVED", measurement); accountLocked("REPLAY_STALE", measurement); }
       replay_stale_measurement_count_++;
       replay_index_++;
       continue;
@@ -975,12 +1015,16 @@ std::vector<UwbRangeMeasurement> UwbManager::takeReplayMeasurements(double curre
             << " match_threshold=" << match_threshold;
         logEventThrottled(current_lidar_stamp, "drop_stale_replay", 3.0, "WARN", oss.str());
       }
+      { std::lock_guard<std::mutex> lock(measurement_mutex_);
+        accountLocked("RECEIVED", measurement); accountLocked("REPLAY_STALE", measurement); }
       replay_stale_measurement_count_++;
       replay_index_++;
       continue;
     }
     UwbRangeMeasurement matched_measurement = measurement;
     matched_measurement.time_diff_s = dt;
+    { std::lock_guard<std::mutex> lock(measurement_mutex_);
+      accountLocked("RECEIVED", matched_measurement); ++in_flight_; }
     measurements.push_back(matched_measurement);
     replay_consumed_measurement_count_++;
     replay_index_++;
@@ -992,26 +1036,37 @@ void UwbManager::publishBackendMeasurements(
     const std::vector<UwbRangeMeasurement> &measurements,
     double lidar_start_stamp)
 {
-  if (!factor_backend_output_en_ || !factor_backend_publisher_ ||
-      measurements.empty())
+  auto finish = [&](const UwbRangeMeasurement &m, const std::string &reason) {
+    std::lock_guard<std::mutex> lock(measurement_mutex_);
+    --in_flight_; accountLocked(reason, m);
+  };
+  if (!factor_backend_output_en_ || !factor_backend_publisher_) {
+    for (const auto &m : measurements) finish(m, "OUTPUT_DISABLED");
     return;
+  }
 
   const std::string source = toLower(input_source_);
   const bool replay_source =
       source == "file" || source == "txt" || source == "replay";
   for (const UwbRangeMeasurement &measurement : measurements)
   {
+    if (measurement.external_message) {
+      factor_backend_publisher_.publish(*measurement.external_message);
+      finish(measurement, "FORWARDED");
+      continue;
+    }
     double measurement_stamp = measurement.stamp;
     if (replay_source)
     {
-      if (!replay_file_start_stamp_ready_ || !std::isfinite(lidar_start_stamp))
-        continue;
+      if (!replay_file_start_stamp_ready_ || !std::isfinite(lidar_start_stamp)) {
+        finish(measurement, "INVALID_REPLAY_TIME"); continue; }
       // The fixed offset is deliberately applied by the backend. This header
       // preserves the rebased txt measurement time before that correction.
       measurement_stamp =
           lidar_start_stamp + measurement.stamp - replay_file_start_stamp_;
     }
-    if (!std::isfinite(measurement_stamp) || measurement_stamp <= 0.0) continue;
+    if (!std::isfinite(measurement_stamp) || measurement_stamp <= 0.0) {
+      finish(measurement, "INVALID_MEASUREMENT_TIME"); continue; }
 
     uwb_serial_driver::UwbRangeArray message;
     message.header.stamp.fromSec(measurement_stamp);
@@ -1024,7 +1079,8 @@ void UwbManager::publishBackendMeasurements(
     message.timestamp_source =
         replay_source ? uwb_serial_driver::UwbRangeArray::REPLAY_REBASED
                       : uwb_serial_driver::UwbRangeArray::HOST_RECEIVE_LOCAL;
-    message.timestamp_uncertainty_ns = 1;
+    // Legacy internally timestamped records have no calibrated uncertainty.
+    message.timestamp_uncertainty_ns = std::numeric_limits<std::uint64_t>::max();
     message.host_receive_stamp = ros::Time::now();
 
     uwb_serial_driver::UwbRange range;
@@ -1040,23 +1096,17 @@ void UwbManager::publishBackendMeasurements(
     range.source_format = measurement.source_format;
     message.ranges.push_back(range);
     factor_backend_publisher_.publish(message);
+    finish(measurement, "FORWARDED");
   }
 }
 
 void UwbManager::handleLine(const std::string &line, double stamp)
 {
-  const auto measurements = parseLine(line, stamp);
+  auto measurements = parseLine(line, stamp);
   logRawLine(stamp, line, measurements);
-  if (measurements.empty()) return;
-
   std::lock_guard<std::mutex> lock(measurement_mutex_);
-  for (const auto &measurement : measurements)
-  {
-    measurement_queue_.push_back(measurement);
-  }
-  while (static_cast<int>(measurement_queue_.size()) > max_queue_size_)
-  {
-    measurement_queue_.pop_front();
+  for (auto &m : measurements) {
+    m.host_arrival_ros = stamp; accountLocked("RECEIVED", m); enqueueLocked(m);
   }
 }
 
@@ -1183,13 +1233,15 @@ std::vector<UwbRangeMeasurement> UwbManager::takeRecentMeasurements(double now)
   std::vector<UwbRangeMeasurement> measurements;
   std::lock_guard<std::mutex> lock(measurement_mutex_);
 
-  while (!measurement_queue_.empty())
-  {
-    UwbRangeMeasurement measurement = measurement_queue_.front();
-    measurement_queue_.pop_front();
-    if (max_age_s_ > 0.0 && now - measurement.stamp > max_age_s_) continue;
-    measurement.time_diff_s = measurement.stamp - now;
-    measurements.push_back(measurement);
+  for (auto it = measurement_queue_.begin(); it != measurement_queue_.end();) {
+    const double age = now - it->stamp;
+    if (max_age_s_ > 0 && age > max_age_s_) {
+      accountLocked("STALE_MEASUREMENT", *it); it = measurement_queue_.erase(it); continue;
+    }
+    // Future samples and holdback use sensor time; timeout uses steady host elapsed time.
+    if (input_mode_ == "external_topic" && age < reorder_hold_s_) { ++it; continue; }
+    it->time_diff_s = -age; measurements.push_back(*it); ++in_flight_;
+    it = measurement_queue_.erase(it);
   }
   return measurements;
 }
@@ -1256,6 +1308,13 @@ void UwbManager::logEventThrottled(double stamp, const std::string &key, double 
 void UwbManager::forwardMeasurementsAt(double current_lidar_stamp, double lidar_start_stamp)
 {
   if (!en_) return;
+  { std::lock_guard<std::mutex> lock(measurement_mutex_);
+    if (!std::isfinite(current_lidar_stamp) || current_lidar_stamp <= 0 ||
+        (input_mode_ == "external_topic" && current_lidar_stamp < latest_raw_stamp_)) {
+      ++transport_counts_["RAW_CLOCK_REJECTED"]; return;
+    }
+    latest_raw_stamp_ = current_lidar_stamp;
+  }
   const std::string source = toLower(input_source_);
   const bool replay = source == "file" || source == "txt" || source == "replay";
   const double now = (replay || input_mode_ == "external_topic") ? current_lidar_stamp : ros::Time::now().toSec();
@@ -1271,4 +1330,75 @@ void UwbManager::emitUwbLine(double stamp, const std::string &level, const std::
     else ROS_INFO_STREAM(line);
   }
   if (file) logEvent(stamp, level, line);
+}
+
+// Caller holds measurement_mutex_: one RECEIVED and one terminal decision per due range.
+void UwbManager::accountLocked(const std::string &reason, const UwbRangeMeasurement &m) {
+  ++transport_counts_[reason];
+  if (!transport_audit_.is_open()) return;
+  transport_audit_ << reason << ',' << std::setprecision(17) << m.stamp << ','
+      << latest_raw_stamp_ << ',' << m.host_arrival_ros << ','
+      << std::chrono::duration<double>(std::chrono::steady_clock::now()-m.arrival_steady).count()
+      << ',' << m.anchor_id << ',' << m.measurement_uid << ','
+      << (m.external_message ? m.external_message->session_id : 0) << ','
+      << (m.external_message ? m.external_message->round_sequence : 0) << ','
+      << std::quoted(m.source_format);
+  const auto *message = m.external_message.get();
+  const auto *range = message && !message->ranges.empty() ? &message->ranges.front() : nullptr;
+  transport_audit_ << ',' << (range ? range->device_segment : 0)
+      << ',' << (range ? range->device_session : 0) << ',' << (range ? range->sequence : 0)
+      << ',' << (message ? static_cast<int>(message->timestamp_source) : 0)
+      << ',' << (message ? message->timestamp_uncertainty_ns : 0)
+      << ',' << (message ? message->host_receive_stamp.toSec() : 0) << '\n';
+  if (!transport_audit_) ROS_ERROR_THROTTLE(1., "UWB transport audit write failed; use manager_status counters");
+}
+
+void UwbManager::enqueueLocked(const UwbRangeMeasurement &m) {
+  auto at = std::upper_bound(measurement_queue_.begin(), measurement_queue_.end(), m.stamp,
+      [](double t, const UwbRangeMeasurement &q) { return t < q.stamp; });
+  measurement_queue_.insert(at, m);
+  while (measurement_queue_.size() > static_cast<size_t>(max_queue_size_)) {
+    accountLocked("QUEUE_OVERFLOW", measurement_queue_.front()); measurement_queue_.pop_front();
+  }
+  maximum_pending_ = std::max(maximum_pending_, measurement_queue_.size());
+}
+
+std::string UwbManager::diagnosticsJson() const {
+  std::lock_guard<std::mutex> lock(measurement_mutex_);
+  std::ostringstream s;
+  s << std::setprecision(17) << "{\"pending\":" << measurement_queue_.size()
+    << ",\"in_flight\":" << in_flight_ << ",\"maximum_pending\":" << maximum_pending_
+    << ",\"latest_raw_time\":" << latest_raw_stamp_
+    << ",\"age_limit_s\":" << max_age_s_ << ",\"hold_s\":" << reorder_hold_s_
+    << ",\"wait_timeout_s\":" << queue_wait_timeout_s_
+    << ",\"age_clock\":\"" << (input_mode_ == "external_topic" ? "latest_raw_minus_measurement" : "legacy_source_dependent")
+    << "\",\"timeout_clock\":\"host_steady_elapsed\",\"counts\":{";
+  bool first = true;
+  for (const auto &n : transport_counts_) { if (!first) s << ','; first = false; s << std::quoted(n.first) << ':' << n.second; }
+  uint64_t received = 0, forwarded = 0, rejected = 0;
+  for (const auto &n : transport_counts_) {
+    if (n.first == "RECEIVED") received = n.second;
+    else if (n.first == "FORWARDED") forwarded = n.second;
+    else if (n.first != "EMPTY_MESSAGES" && n.first != "RAW_CLOCK_REJECTED" &&
+             n.first.rfind("OBSERVED_", 0) != 0) rejected += n.second;
+  }
+  s << "},\"received\":" << received << ",\"forwarded\":" << forwarded
+    << ",\"rejected\":" << rejected << ",\"audit_write_ok\":" << (transport_audit_.good() ? "true" : "false")
+    << ",\"conservation_delta\":" << (static_cast<int64_t>(received)-static_cast<int64_t>(forwarded+rejected+measurement_queue_.size()+in_flight_))
+    << '}'; return s.str();
+}
+
+void UwbManager::diagnosticsTick(const ros::WallTimerEvent &) {
+  { std::lock_guard<std::mutex> lock(measurement_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = measurement_queue_.begin(); it != measurement_queue_.end();) {
+      if (std::chrono::duration<double>(now-it->arrival_steady).count() > queue_wait_timeout_s_) {
+        accountLocked("QUEUE_WAIT_TIMEOUT", *it); it = measurement_queue_.erase(it);
+      } else ++it;
+    }
+    if (transport_audit_.is_open()) transport_audit_.flush();
+  }
+  if (diagnostics_publisher_) {
+    std_msgs::String status; status.data = diagnosticsJson(); diagnostics_publisher_.publish(status);
+  }
 }

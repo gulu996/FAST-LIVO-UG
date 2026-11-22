@@ -93,6 +93,7 @@ endif()
 
 # Find catkin and required dependencies
 find_package(catkin REQUIRED COMPONENTS
+  diagnostic_msgs
   gnss_comm
   gnss_serial_driver
   geometry_msgs
@@ -171,7 +172,7 @@ set(Sophus_LIBRARIES libSophus.so)
 
 # Define the catkin package
 catkin_package(
-  CATKIN_DEPENDS gnss_comm gnss_serial_driver geometry_msgs nav_msgs sensor_msgs sensor_time_msgs roscpp rospy std_msgs message_runtime cv_bridge vikit_common vikit_ros image_transport uwb_serial_driver
+  CATKIN_DEPENDS diagnostic_msgs gnss_comm gnss_serial_driver geometry_msgs nav_msgs sensor_msgs sensor_time_msgs roscpp rospy std_msgs message_runtime cv_bridge vikit_common vikit_ros image_transport uwb_serial_driver
   DEPENDS EIGEN3 PCL OpenCV Sophus GTSAM
 )
 
@@ -224,6 +225,9 @@ add_executable(visionpro_pointcloud_gateway src/visionpro_pointcloud_gateway.cpp
 target_link_libraries(visionpro_pointcloud_gateway ${catkin_LIBRARIES} ${Boost_LIBRARIES})
 add_dependencies(visionpro_pointcloud_gateway ${catkin_EXPORTED_TARGETS})
 add_executable(uwb_manager_self_test src/uwb_manager_self_test.cpp)
+add_executable(uwb_transport_node src/uwb_transport_node.cpp)
+add_dependencies(uwb_transport_node ${catkin_EXPORTED_TARGETS})
+target_link_libraries(uwb_transport_node uwb ${catkin_LIBRARIES})
 add_executable(gnss_adapter_node src/gnss_adapter_node.cpp)
 add_executable(gnss_adapter_self_test src/gnss_adapter_self_test.cpp)
 add_executable(gnss_fusion_policy_self_test src/gnss_fusion_policy_self_test.cpp)
