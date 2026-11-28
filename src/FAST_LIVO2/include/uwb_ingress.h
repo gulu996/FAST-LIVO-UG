@@ -7,6 +7,25 @@
 
 // Shared admission rules; never manufacture hardware time-mapping validity.
 namespace uwb_ingress {
+inline std::string captureOnlyRejection(const uwb_serial_driver::UwbRangeArray& m,
+                                       const uwb_serial_driver::UwbRange& r) {
+  auto lower = [](std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
+    return text;
+  };
+  // FRAME7 has no verified RF measurement-time contract. Claimed validity bits
+  // cannot promote this capture format, including a forged FUSION_VALID state.
+  const auto protocol = lower(m.protocol), format = lower(r.source_format);
+  if (protocol.find("frame7") != std::string::npos || format.find("frame7") != std::string::npos)
+    return "FRAME7_MEASUREMENT_TIME_UNVERIFIED";
+  // Explicit receipt-only provenance remains diagnostic even if a format label
+  // is absent. Legacy generic senders without these markers keep their contract.
+  if (lower(m.mapping_state) == "receive_time_mapped" ||
+      lower(m.mapping_source) == "host_arrival_only" ||
+      protocol.find("capture_only") != std::string::npos)
+    return "RECEIVE_TIME_ONLY";
+  return "";
+}
 inline bool simulated(const uwb_serial_driver::UwbRangeArray& m) {
   auto marked = [](std::string text) {
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });

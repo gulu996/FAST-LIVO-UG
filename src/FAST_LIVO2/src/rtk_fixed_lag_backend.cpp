@@ -1432,10 +1432,6 @@ void RtkFixedLagBackend::uwbRangeCallback(
     measurement.raw_stamp = message->header.stamp;
     measurement.aligned_stamp = message->header.stamp;
     const bool uwb3 = uwb3_contract::isUwb3(*message, range);
-    if (!uwb3 && !measurement.aligned_stamp.isZero() &&
-        std::isfinite(config_.uwb_time_offset_s)) {
-      measurement.aligned_stamp += ros::Duration(config_.uwb_time_offset_s);
-    }
     measurement.anchor_id = static_cast<int>(range.anchor_id);
     measurement.raw_range_m = range.raw_range_m;
     measurement.measurement_uid =
@@ -1449,6 +1445,12 @@ void RtkFixedLagBackend::uwbRangeCallback(
 
     if (uwb_ingress::simulated(*message) && !config_.uwb_allow_simulated) {
       rejectUwb("SIMULATED_DISABLED", &measurement); continue;
+    }
+    const auto capture_only = uwb_ingress::captureOnlyRejection(*message, range);
+    if (!capture_only.empty()) { rejectUwb(capture_only, &measurement); continue; }
+    if (!uwb3 && !measurement.aligned_stamp.isZero() &&
+        std::isfinite(config_.uwb_time_offset_s)) {
+      measurement.aligned_stamp += ros::Duration(config_.uwb_time_offset_s);
     }
     if (uwb3) {
       // distance_m already includes the vendor's correction. Never subtract
@@ -2896,7 +2898,8 @@ void RtkFixedLagBackend::rejectUwb(
     double association_dt_s, std::int64_t associated_key) {
   ++uwb_rejected_;
   if (measurement) ++uwb_anchor_statistics_[measurement->anchor_id].rejected;
-  if (reason == "SIMULATED_DISABLED" || reason == kUwbInvalid || reason == kUwbUnknownAnchor ||
+  if (reason == "SIMULATED_DISABLED" || reason == "FRAME7_MEASUREMENT_TIME_UNVERIFIED" ||
+      reason == "RECEIVE_TIME_ONLY" || reason == kUwbInvalid || reason == kUwbUnknownAnchor ||
       reason == "INVALID_INNOVATION_COVARIANCE" || reason == "INVALID_UWB3_RANGE" ||
       reason == "INVALID_UWB3_TIMESTAMP" || reason == "PROTOCOL_MISMATCH" ||
       reason.rfind("TIME_MAPPING_", 0) == 0)

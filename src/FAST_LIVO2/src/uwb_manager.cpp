@@ -619,6 +619,8 @@ void UwbManager::ingestExternalRanges(
     if (uwb_ingress::simulated(message) && !allow_simulated_) {
       accountLocked("SIMULATED_DISABLED", m); continue;
     }
+    const auto capture_only = uwb_ingress::captureOnlyRejection(message, range);
+    if (!capture_only.empty()) { accountLocked(capture_only, m); continue; }
     // Preserve real UWB3 attempts, including invalid ones, for backend contract diagnostics.
     if (uwb3_contract::isUwb3(message, range)) {
       if (range.duplicate) ++transport_counts_["OBSERVED_UWB3_DUPLICATE"];

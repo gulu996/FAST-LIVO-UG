@@ -18,6 +18,39 @@
 namespace fast_livo_backend {
 
 struct RtkFixedLagBackendSelfTestAccess {
+  static bool captureOnlyAdmission() {
+    RtkFixedLagBackend b;
+    b.config_.enable=false; b.config_.save_results=false; b.config_.save_text_log=false;
+    b.config_.uwb_factor_backend_en=true;
+    auto m=boost::make_shared<uwb_serial_driver::UwbRangeArray>();
+    m->protocol="H743_FRAME7_V2_CAPTURE_ONLY"; m->header.stamp=ros::Time(10,0);
+    m->timestamp_source=m->HOST_RECEIVE_LOCAL;
+    m->timestamp_uncertainty_ns=std::numeric_limits<uint64_t>::max();
+    m->mapping_state="RECEIVE_TIME_MAPPED";
+    uwb_serial_driver::UwbRange r; r.source_format="FRAME7_V2";
+    r.anchor_id=1; r.valid=true; r.raw_range_m=r.corrected_range_m=3.; m->ranges={r};
+    auto rejected = [&](const std::string& reason) {
+      b.uwbRangeCallback(m);
+      return b.last_reject_reason_=="UWB_"+reason && b.pending_uwb_.empty() &&
+             b.uwb_factor_count_==0 && b.uwb_parsed_==0;
+    };
+    if (!rejected("FRAME7_MEASUREMENT_TIME_UNVERIFIED")) return false;
+    m->mapping_state="FUSION_VALID"; m->absolute_offset_known=true;
+    m->timestamp_source=m->TIM5_RELATIVE_LIVOX; m->timestamp_uncertainty_ns=1;
+    m->ranges[0].time_valid=m->ranges[0].time_consistent=true;
+    if (!rejected("FRAME7_MEASUREMENT_TIME_UNVERIFIED")) return false;
+    m->protocol="uwb3";
+    if (!rejected("FRAME7_MEASUREMENT_TIME_UNVERIFIED")) return false;
+    m->protocol="frame7"; m->ranges[0].source_format="uwb3";
+    if (!rejected("FRAME7_MEASUREMENT_TIME_UNVERIFIED")) return false;
+    m->protocol="legacy"; m->ranges[0].source_format="pairs";
+    m->mapping_state="RECEIVE_TIME_MAPPED";
+    if (!rejected("RECEIVE_TIME_ONLY")) return false;
+    m->mapping_state="FUSION_VALID"; m->mapping_source="HOST_ARRIVAL_ONLY";
+    if (!rejected("RECEIVE_TIME_ONLY")) return false;
+    return b.uwb_received_==6 && b.uwb_invalid_rejected_==6 &&
+           b.seen_uwb3_events_.empty() && b.seen_generic_uwb_events_.empty();
+  }
   static bool genericIngressOrdering() {
     RtkFixedLagBackend b;b.config_.enable=false;b.config_.save_results=false;b.config_.save_text_log=false;
     b.config_.uwb_factor_backend_en=true;
@@ -32,7 +65,11 @@ struct RtkFixedLagBackendSelfTestAccess {
     b.uwbRangeCallback(m);if(b.uwb_duplicate_rejected_!=1)return false;
     // New timestamp with the same event identity is also a duplicate.
     m->header.stamp=ros::Time(13,0);b.uwbRangeCallback(m);
-    return b.uwb_duplicate_rejected_==2&&b.pending_uwb_.size()==2&&b.uwb_factor_count_==0;
+    if(b.uwb_duplicate_rejected_!=2||b.pending_uwb_.size()!=2)return false;
+    m->protocol="legacy"; m->timestamp_source=m->HOST_RECEIVE_LOCAL;
+    m->timestamp_uncertainty_ns=1000000; m->ranges[0].source_format="pairs";
+    b.uwbRangeCallback(m);
+    return b.pending_uwb_.size()==3&&b.uwb_factor_count_==0;
   }
 
   static bool uwbPendingCapacityBeforeInitialization() {
@@ -113,10 +150,20 @@ struct RtkFixedLagBackendSelfTestAccess {
     ++msg->ranges[0].sequence;
     msg->ranges[0].status = "RX_ERROR";
     backend.uwbRangeCallback(msg);
-    return backend.last_reject_reason_ == "UWB_INVALID_UWB3_RANGE" &&
+    if (!(backend.last_reject_reason_ == "UWB_INVALID_UWB3_RANGE" &&
            backend.uwb_duplicate_rejected_ == 1 && backend.uwb_invalid_rejected_ == 4 &&
            backend.pending_uwb_.empty() && backend.uwb_factor_count_ == 0 &&
-           backend.active_uwb_factors_ == 0;
+           backend.active_uwb_factors_ == 0)) return false;
+    // A complete UWB3 contract still enters the original backend queue. This
+    // tests software admission, not physical hardware synchronization.
+    backend.config_.uwb_factor_backend_en = true;
+    UwbAnchorConfig a; a.id=1; a.enabled=true; a.position=gtsam::Point3(10,0,0);
+    backend.config_.uwb_anchors[1]=a;
+    ++msg->ranges[0].sequence; msg->ranges[0].status="OK";
+    backend.uwbRangeCallback(msg);
+    return backend.pending_uwb_.size()==1 && backend.uwb_parsed_==1 &&
+           backend.pending_uwb_.front().aligned_stamp==msg->header.stamp &&
+           backend.pending_uwb_.front().corrected_range_m==1.234;
   }
   struct GnssWeightResult {
     double fixed_quality_scale = 0.0;
@@ -1198,6 +1245,7 @@ int main() {
     require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::
                 uwbPendingCapacityBeforeInitialization(),
             "UWB queue capacity must hold before alignment/graph initialization");
+    require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::captureOnlyAdmission(), "FRAME7 and receive-only timestamps cannot enter the graph");
     require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::genericIngressOrdering(), "generic UWB admission, ordering and duplicate identity");
     require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::uwb3DiagnosticContract(),
             "UWB3 metadata/time/bias/disabled-factor contract failed");

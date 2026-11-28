@@ -8,6 +8,31 @@
 #include <limits>
 
 struct UwbManagerSelfTestAccess {
+  static void captureOnlyAdmission() {
+    UwbManager m; m.setInputMode("external_topic");
+    uwb_serial_driver::UwbRangeArray x;
+    x.protocol="H743_FRAME7_V2_CAPTURE_ONLY"; x.header.stamp=ros::Time(10,0);
+    x.timestamp_source=x.HOST_RECEIVE_LOCAL;
+    x.timestamp_uncertainty_ns=std::numeric_limits<uint64_t>::max();
+    x.mapping_state="RECEIVE_TIME_MAPPED";
+    uwb_serial_driver::UwbRange r; r.source_format="FRAME7_V2";
+    r.anchor_id=1; r.valid=true; r.raw_range_m=r.corrected_range_m=3.; x.ranges={r};
+    m.ingestExternalRanges(x);
+    // Neither forged timing flags nor changing just one format label grants admission.
+    x.mapping_state="FUSION_VALID"; x.absolute_offset_known=true;
+    x.timestamp_source=x.TIM5_RELATIVE_LIVOX; x.timestamp_uncertainty_ns=1;
+    x.ranges[0].time_valid=x.ranges[0].time_consistent=true;
+    m.ingestExternalRanges(x);
+    x.protocol="uwb3"; m.ingestExternalRanges(x);
+    x.protocol="frame7"; x.ranges[0].source_format="uwb3"; m.ingestExternalRanges(x);
+    assert(m.transport_counts_["FRAME7_MEASUREMENT_TIME_UNVERIFIED"]==4);
+    x.protocol="legacy"; x.ranges[0].source_format="pairs";
+    x.mapping_state="RECEIVE_TIME_MAPPED"; m.ingestExternalRanges(x);
+    x.mapping_state="FUSION_VALID"; x.mapping_source="HOST_ARRIVAL_ONLY"; m.ingestExternalRanges(x);
+    assert(m.transport_counts_["RECEIVE_TIME_ONLY"]==2);
+    assert(m.pendingMeasurementCount()==0 && m.seen_external_.empty());
+    assert(m.transport_counts_["RECEIVED"]==6 && m.transport_counts_["FORWARDED"]==0);
+  }
   static void ingressAccounting() {
     UwbManager m; m.setInputMode("external_topic");
     uwb_serial_driver::UwbRangeArray x; x.protocol="simulated";
@@ -43,6 +68,7 @@ struct UwbManagerSelfTestAccess {
 int main()
 {
   ros::Time::init();
+  UwbManagerSelfTestAccess::captureOnlyAdmission();
   UwbManagerSelfTestAccess::ingressAccounting();
   double corrected_range_m = 0.0;
   UwbRejectReason range_reject_reason = UwbRejectReason::NONE;
@@ -119,6 +145,21 @@ int main()
   external_manager.ingestExternalRanges(external);
   assert(external_manager.diagnosticsJson().find("OBSERVED_UWB3_DUPLICATE")!=std::string::npos);
   assert(external_manager.pendingMeasurementCount() == 1); // UWB3 bypasses LIVO queue.
+
+  external.mapping_state="FUSION_VALID"; external.mapping_source="TIM5_RELATIVE";
+  external.absolute_offset_known=true; external.timestamp_uncertainty_ns=1000000;
+  external.timestamp_source=external.TIM5_RELATIVE_LIVOX;
+  external.host_measure_monotonic_ns=1000000;
+  auto &legal=external.ranges[0]; legal.anchor_id=1; legal.protocol_version=1;
+  legal.duplicate=false; legal.crc_valid=legal.device_valid=legal.valid=true;
+  legal.time_valid=legal.time_consistent=true; legal.status="OK";
+  legal.start_us=100; legal.end_us=104; legal.measure_us=102;
+  assert(uwb3_contract::rejection(external,legal).empty());
+  const auto before=serialize(external);
+  external_manager.ingestExternalRanges(external);
+  assert(serialize(external)==before);
+  assert(external_manager.diagnosticsJson().find("\"OUTPUT_DISABLED\":2")!=std::string::npos);
+  assert(external_manager.pendingMeasurementCount()==1);
 
   std::cout << "uwb_manager_self_test: PASS (range validation, replay deduplication and external timestamp ingress)\n";
 }
