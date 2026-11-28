@@ -556,6 +556,18 @@ void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
                config_.uwb_initial_prior_rotation_sigma_rad);
   params.param("uwb_factor_backend_en", config_.uwb_factor_backend_en,
                config_.uwb_factor_backend_en);
+  // The isolated tunnel replay owns scalar states. Never interpret its ranges
+  // as Pose3 observations if its configuration is loaded into this node.
+  std::string uwb_mode = "range_3d";
+  if (params.hasParam("uwb_fusion_mode") &&
+      !params.getParam("uwb_fusion_mode", uwb_mode))
+    throw std::invalid_argument("rtk_backend/uwb_fusion_mode must be a string");
+  if (uwb_mode == "tunnel_1d") {
+    config_.uwb_factor_backend_en = false;
+    ROS_WARN("[RTK_BACKEND] tunnel_1d uses tools/tunnel_1d/replay.py; Pose3 UWB factors disabled.");
+  } else if (uwb_mode != "range_3d") {
+    throw std::invalid_argument("unknown rtk_backend/uwb_fusion_mode: " + uwb_mode);
+  }
   params.param("uwb_diagnostics_en", config_.uwb_diagnostics_en,
                config_.uwb_diagnostics_en);
   params.param("uwb_range_topic", config_.uwb_range_topic,
