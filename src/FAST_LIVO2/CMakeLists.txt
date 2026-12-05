@@ -477,6 +477,8 @@ target_compile_options(gnss_fusion_policy_self_test PRIVATE -UNDEBUG)
 # Scoped software fixtures; require an isolated ROS master and explicit input/output paths.
 add_executable(backend_odometry_commit_self_test src/backend_odometry_commit_self_test.cpp)
 get_target_property(LIVO_TEST_LINK_LIBRARIES fastlivo_mapping LINK_LIBRARIES)
+add_executable(pcd_save_self_test src/pcd_save_self_test.cpp)
+target_link_libraries(pcd_save_self_test ${LIVO_TEST_LINK_LIBRARIES})
 target_link_libraries(backend_odometry_commit_self_test ${LIVO_TEST_LINK_LIBRARIES} rtk_fixed_lag_backend)
 add_executable(backend_real_input_self_test src/backend_real_input_self_test.cpp)
 target_link_libraries(backend_real_input_self_test rtk_fixed_lag_backend gnss_adapter uwb ${catkin_LIBRARIES})

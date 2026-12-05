@@ -1,0 +1,32 @@
+<launch>
+  <arg name="enable_experiment" default="false"/>
+  <arg name="start_capture" default="false"/>
+  <arg name="run_dir" unless="$(arg start_capture)" default=""/>
+  <arg name="run_dir" if="$(arg start_capture)"/>
+  <arg name="graph_binary" default="$(env HOME)/.cache/fast_livo_ug/tunnel_1d_uwb3_experiment/tunnel_scalar_graph"/>
+  <arg name="config" default="$(find fast_livo)/tools/tunnel_1d/uwb3_corridor_experiment.json"/>
+  <arg name="alignment_mode" default=""/>
+  <arg name="capture_launch" default="$(find fast_livo)/config/tunnel_1d_experiment/corridor_capture.launch"/>
+  <arg name="uwb_port" default="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"/>
+  <arg name="visual" default="true"/>
+  <arg name="record_bag" default="true"/>
+  <arg name="save_pcd" default="true"/>
+  <group if="$(arg enable_experiment)">
+    <include if="$(arg start_capture)" file="$(arg capture_launch)">
+      <arg name="run_dir" value="$(arg run_dir)"/>
+      <arg name="uwb_port" value="$(arg uwb_port)"/>
+      <arg name="visual" value="$(arg visual)"/>
+      <arg name="record_bag" value="$(arg record_bag)"/>
+    </include>
+    <param if="$(arg start_capture)" name="pcd_save/pcd_save_en" value="$(arg save_pcd)"/>
+    <node pkg="fast_livo" type="uwb3_experimental_node.py" name="tunnel_1d_experiment" output="screen">
+      <env name="OPENBLAS_NUM_THREADS" value="1"/>
+      <env name="PYTHONDONTWRITEBYTECODE" value="1"/>
+      <param name="enabled" value="true"/>
+      <param name="config" value="$(arg config)"/>
+      <param name="alignment_mode" value="$(arg alignment_mode)" type="str"/>
+      <param name="graph_binary" value="$(arg graph_binary)"/>
+      <param name="audit_csv" value="$(eval arg('run_dir') + '/tunnel_1d_experiment.csv' if arg('run_dir') else '')"/>
+    </node>
+  </group>
+</launch>

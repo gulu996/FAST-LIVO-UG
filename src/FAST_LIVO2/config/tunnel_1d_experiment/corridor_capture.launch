@@ -1,0 +1,24 @@
+<launch>
+  <arg name="run_dir"/>
+  <arg name="duration_s" default="720"/>
+  <arg name="uwb_port" default="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"/>
+  <arg name="visual" default="true"/>
+  <arg name="record_bag" default="true"/>
+  <include file="$(find sensor_recording_bringup)/launch/local_uwb3_validation.launch">
+    <arg name="run_dir" value="$(arg run_dir)"/>
+    <arg name="duration_s" value="$(arg duration_s)"/>
+    <arg name="uwb_port" value="$(arg uwb_port)"/>
+  </include>
+  <include file="$(dirname)/mapping_live_probe.launch">
+    <arg name="output_root" value="$(arg run_dir)/frontend"/>
+    <arg name="visual" value="$(arg visual)"/>
+  </include>
+  <param name="use_sim_time" value="false"/>
+  <param name="rtk_backend/enable" value="false"/>
+  <param name="/left_camera/image/compressed/format" value="jpeg"/>
+  <param name="/left_camera/image/compressed/jpeg_quality" value="85"/>
+  <group if="$(arg record_bag)">
+    <node pkg="rosbag" type="record" name="corridor_bag" output="screen" required="true"
+          args="--split --size=2048 --lz4 --min-space=3G --buffsize=256 -O &quot;$(arg run_dir)/corridor.bag&quot; /livox/lidar /livox/imu /left_camera/image/compressed /backend/livo_odom_raw /uwb/raw /uwb/ranges /uwb/backend_ranges /uwb/backend_diagnostics /livox_lidar_publisher2/timestamp_diagnostics /mvs_camera_trigger/timestamp_diagnostics /rosout"/>
+  </group>
+</launch>

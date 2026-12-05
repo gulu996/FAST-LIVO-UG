@@ -6,27 +6,27 @@
 
 # Not needed for single camera. Specify serial number for multiple cameras. 
 #SerialNumber: "DA6782887"
-SerialNumber: "DA4688474"
+SerialNumber: "DA7535870" # MV-CU013-A0UC，2026-11-24实际读回
 
 TopicName: "left_camera/image"
 
 TriggerEnable: 1 # 0 stands for Off, 1 stands for On
 
-#ExposureAutoMode: 0 # 0 stands for Off, 1 stands for Once, 2 stands for Continues
-#ExposureTime: 5000 # us
+# 室内外：限幅连续自动曝光；切换为模式0时使用下面的固定曝光值。
+ExposureTime: 8000 # us，仅ExposureAutoMode=0时生效
 
-ExposureAutoMode: 2
+ExposureAutoMode: 2 # 0=Off, 1=Once, 2=Continuous
 AutoExposureTimeLower: 100
-AutoExposureTimeUpper: 50000
+AutoExposureTimeUpper: 8000 # us；自由运行实测，外触发/运动场景仍需复核
 
-image_scale: 0.5 # 1 0.5
-GainAuto: 2 # Gain Auto, 0 stands for Off, 1 stands for Once, 2 stands for Continues
-Gain: 10 # min: 0   max: 17.0166
-Gamma: 0.7  # min: 0   max: 17.0166
-GammaSelector: 1 # 0 stands for user, 1 stands for sRGB
-# GammaEnable: 1
+image_scale: 1.0 # 原生1280x1024；FAST-LIVO相机内参必须与此分辨率及本机标定匹配
+GainAuto: 0 # 固定增益，避免曝光和增益同时自由变化
+Gain: 8.0 # 本机实际读回约8.0057，设备范围0~16.3704
+Gamma: 1.0 # 线性值；GammaEnable关闭时不应用Gamma校正
+GammaSelector: 1 # 本机SDK枚举：1=User, 2=sRGB
+# 普通驱动不读取GammaEnable/BalanceWhiteAuto；不可仅靠YAML保证二者关闭。
 
-PixelFormat: 5 # 0: RGB8, 1: BayerRG8, 2: BayerRG12Packed, 3: BayerGB12Packed, 4: BayerGB8, 5: BayerBG8
+PixelFormat: 4 # 0: RGB8, 1: BayerRG8, 2: BayerRG12Packed, 3: BayerGB12Packed, 4: BayerGB8, 5: BayerBG8
 
-AcquisitionFrameRate: 10 #采集帧率
+AcquisitionFrameRate: 10 # 采集上限；外触发实际帧率由触发信号决定
 

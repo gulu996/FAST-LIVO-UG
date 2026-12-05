@@ -1,0 +1,37 @@
+udp_report:
+  en: false                     # 显式开启独立发送节点
+  target_ip: '39.105.112.38'     # 厂家服务器 IPv4。本地测试填 127.0.0.1
+  target_port: 9001              # 2026-11-29 厂家 UDP 端口，可改
+  rate_hz: 1.0                   # 定位上报频率，Hz
+  allow_public_send: false       # 准许非回环发送。仅在核对服务器与设备编号后开启
+  people_id: null                # 厂家分配的实际正整数编号，无默认编号
+  pose_source: raw_livo          # raw_livo / uwb_fused / gnss_fused，启动时选定
+  fallback_to_raw: false         # 所选输出失效时才可回退，诊断显示实际来源
+  allow_experimental_uwb: false  # 选 uwb_fused 须明确允许 TIME_UNVERIFIED 实验位姿
+  legacy_gui_unlock_enabled: false  # 旧版 Windows 界面兼容启动帧，默认关闭
+  legacy_gui_unlock_frames: 5       # 仅前 N 个成功发送的报文生效，范围 1–20
+  legacy_gui_unlock_state: 4        # 兼容报文状态仅可选 4 或 5，真实状态另行诊断
+  max_pose_age_sec: 2.0           # 位姿接收或传感器时戳停止推进的最长时间，秒
+  max_imu_age_sec: 2.0            # 加速度消息的最长新鲜度，秒
+  max_gnss_age_sec: 3.0           # GNSS 时间与质量的最长新鲜度，秒
+  origin_mode: manual            # 前端/实验用 manual；GNSS 后端用 gnss
+  origin_longitude: null         # ENU 原点经度，度。gnss 下可填实际 GNSS 适配器原点以便晚启动
+  origin_latitude: null          # ENU 原点纬度，度
+  origin_altitude: null          # ENU 原点 WGS84 椭球高，米。三项一起填写
+  initial_east: 0.0              # 首帧 IMU/body 相对 ENU 原点的初始东向偏移，米
+  initial_north: 0.0             # 首帧 IMU/body 相对 ENU 原点的初始北向偏移，米
+  initial_up: 0.0                # 首帧 IMU/body 相对 ENU 原点的初始向上偏移，米
+  initial_heading_deg: null      # 首帧设备航向，度。北 0、东 90，顺时针。gnss 下不用
+  body_forward_axis: null        # 实际设备前向在 IMU/body 的轴，填 '+x'、'-x'、'+y'、'-y'、'+z' 或 '-z'
+  yaw_unit: rad                  # Windows yaw 单位，rad 或 deg，按联调结果配置
+  yaw_convention: north_cw       # north_cw 为北零顺时针；east_ccw 为东零逆时针
+  missing_gnss_time: zero        # zero 或 system_gps，有新鲜接收机时间时优先使用接收机
+  zero_time_confirmed: false    # 正式接收端确认接受零时间占位后才允许公网使用
+  host_utc_trusted: false       # 确认主机 UTC 已可靠同步后才开启 system_gps
+  gps_minus_utc_sec: null       # 可信通告所给 GPS−UTC 秒数，供 system_gps，无默认值
+  gps_offset_valid_until: null  # 上述通告的失效日期（UTC），填 'YYYY-MM-DD'，当日开始失效
+  imu_topic: /livox/imu          # 实机 IMU 话题
+  imu_acceleration_unit: g      # 当前 Livox 驱动直接发 g；配置其他 IMU 时可填 m_s2
+  gnss_status_topic: /gnss_fusion/status   # GNSS 适配器输出的接收机质量
+  gnss_time_topic: /gnss/pvt_local         # 含 utc_valid 与接收机 GPS 周/周内秒的 PVT
+  gnss_adapter_node: /gnss_adapter        # 自动原点只接受此适配器自己的运行日志

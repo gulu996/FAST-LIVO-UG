@@ -1,0 +1,14 @@
+<launch>
+  <arg name="output_root" default="$(env HOME)/data"/>
+  <arg name="visual" default="true"/>
+  <arg name="rviz" default="true"/>
+  <include file="$(find fast_livo)/config/tunnel_1d_experiment/mapping_live_probe.launch">
+    <arg name="output_root" value="$(arg output_root)"/>
+    <arg name="visual" value="$(arg visual)"/>
+    <arg name="rviz" value="$(arg rviz)"/>
+  </include>
+  <!-- Restore the MID-360 template's PCD output after the legacy validation include. -->
+  <param name="pcd_save/pcd_save_en" value="true"/>
+  <param name="evo/pose_output_en" value="true"/>
+  <param name="evo/seq_name" value="livo_raw_online"/>
+</launch>

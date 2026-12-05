@@ -301,22 +301,19 @@ pos_output:
   format: "timestamp_xyz_quat"
 
 pcd_save:
-  pcd_save_en: false
+  pcd_save_en: true
   save_log_en: true # 日志写盘
   save_path: "/home/gulu/data"
   global_map_pub: true   #need to set pcd_save_en true, x86上请设为false
   colmap_output_en: false # need to set interval = -1
   filter_size_pcd: 0.05
-  max_cache_points: 40000 # 缓存点云硬上限（RGB或强度）
+  max_cache_points: 40000 # 达到此点数就完整写出一块，不删旧点；单帧可越过阈值
   interval: 100
-  # how many LiDAR frames saved in each pcd file;
-  # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
+  # 保存调用间隔；点数阈值也会提前触发写出，正常退出补存尾块。
+  # -1 禁用间隔写出；仍受 max_cache_points 触发分块。<=0 点数阈值才禁用容量分块。
 
 udp_report:
-  en: true
-  device_id: "fast_livo2_001"
-  target_ip: "127.0.0.1"
-  target_port: 9000
+  en: false # 前端旧 UDP 已移除。独立发送节点使用 config/udp_report.yaml。
 
 aruco_landmarks:
   aruco_landmarks_en: false

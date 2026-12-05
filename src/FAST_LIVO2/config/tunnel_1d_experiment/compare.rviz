@@ -1,0 +1,50 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz/Grid
+      Enabled: true
+      Name: Floor grid
+      Cell Size: 1
+      Plane Cell Count: 50
+      Reference Frame: <Fixed Frame>
+      Value: true
+    - Class: rviz/Path
+      Enabled: true
+      Name: Raw LIVO
+      Topic: /tunnel_1d_experiment/livo_path
+      Color: 63; 144; 230
+      Alpha: 1
+      Line Style: Lines
+      Pose Style: None
+      Buffer Length: 1
+      Value: true
+    - Class: rviz/Path
+      Enabled: true
+      Name: UWB3 experiment, time unverified
+      Topic: /tunnel_1d_experiment/path
+      Color: 250; 126; 52
+      Alpha: 1
+      Line Style: Lines
+      Pose Style: None
+      Buffer Length: 1
+      Value: true
+  Enabled: true
+  Global Options:
+    Background Color: 34; 36; 41
+    Fixed Frame: odom
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz/Interact
+    - Class: rviz/MoveCamera
+  Views:
+    Current:
+      Class: rviz/TopDownOrtho
+      Name: Current View
+      Scale: 38
+      X: 9
+      Y: 0
+      Angle: 0

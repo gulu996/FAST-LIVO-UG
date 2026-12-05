@@ -1,0 +1,40 @@
+<launch>
+  <!-- One entry point for the three real sensors and diagnostic UWB consumers.
+       Host sensor NIC must have 192.168.1.50/24; no network/firmware writes here. -->
+  <arg name="run_dir"/>
+  <arg name="duration_s" default="60"/>
+  <arg name="uwb_port" default="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"/>
+  <arg name="mvs_library_dir" default="/opt/MVS/lib/64"/>
+  <param name="use_sim_time" value="false"/>
+  <param name="xfer_format" value="1"/>
+  <param name="multi_topic" value="0"/>
+  <param name="data_src" value="0"/>
+  <param name="publish_freq" type="double" value="10.0"/>
+  <param name="output_data_type" value="0"/>
+  <param name="user_config_path" value="$(find sensor_recording_bringup)/config/local_uwb3/MID360.json"/>
+  <param name="frame_id" value="livox_frame"/>
+  <param name="enable_lidar_bag" value="false"/>
+  <param name="enable_imu_bag" value="false"/>
+  <node pkg="livox_ros_driver2" type="livox_ros_driver2_node" name="livox_lidar_publisher2" output="screen" required="true">
+    <param name="timeshare_path" value="$(arg run_dir)/timeshare"/>
+    <param name="imu_timeshare_path" value="$(arg run_dir)/timeshare_imu"/>
+    <param name="imu_anchor_enable" value="true"/>
+  </node>
+  <node pkg="mvs_ros_driver" type="grabImgWithTrigger" name="mvs_camera_trigger"
+        args="$(find mvs_ros_driver)/config/left_camera_trigger.yaml" output="screen" required="true">
+    <env name="LD_LIBRARY_PATH" value="/usr/lib/x86_64-linux-gnu:$(arg mvs_library_dir):$(optenv LD_LIBRARY_PATH)"/>
+    <param name="timeshare_path" value="$(arg run_dir)/timeshare"/>
+  </node>
+  <!-- Reuse the existing mandatory backend parameters. The included validation
+       launch below overrides enable=false and uwb_factor_backend_en=false. -->
+  <rosparam ns="uwb3_validation" command="load"
+            file="$(find fast_livo)/config/rtk_fixed_lag_backend_mid360.yaml"/>
+  <include file="$(find uwb_serial_driver)/launch/uwb3_validation.launch">
+    <arg name="run_dir" value="$(arg run_dir)"/>
+    <arg name="duration_s" value="$(arg duration_s)"/>
+    <arg name="port" value="$(arg uwb_port)"/>
+    <arg name="imu_timeshare_path" value="$(arg run_dir)/timeshare_imu"/>
+    <arg name="start_transport" value="true"/>
+    <arg name="start_backend_diagnostics" value="true"/>
+  </include>
+</launch>

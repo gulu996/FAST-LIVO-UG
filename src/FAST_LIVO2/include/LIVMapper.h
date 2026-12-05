@@ -25,7 +25,6 @@ which is included as part of this source code package.
 #include <cv_bridge/cv_bridge.h>
 #include <image_transport/image_transport.h>
 #include <nav_msgs/Path.h>
-#include <netinet/in.h>
 #include <std_msgs/Bool.h>
 #include <vikit/camera_loader.h>
 
@@ -49,7 +48,7 @@ public:
   bool publishRawBackendOdometryMessage(const nav_msgs::Odometry &odometry);
   void finishRawBackendOdometry(bool committed);
   V3D outputPosition() const;
-  void savePCD();
+  void savePCD(bool final = true);
   void print_landmarks();
   void processImu();
   bool shouldSelectVisualFrame();
@@ -86,9 +85,6 @@ public:
   void publish_odometry(const ros::Publisher &pubOdomAftMapped);
   void publish_mavros(const ros::Publisher &mavros_pose_publisher);
   void publish_path(const ros::Publisher pubPath);
-  void initializeUdpReporter();
-  void sendUdpMessage(const std::string &message);
-  void sendUdpPose(const Eigen::Vector3d &position);
   void readParameters(ros::NodeHandle &nh);
   template <typename T> void set_posestamp(T &out);
   template <typename T> void pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi, Eigen::Matrix<T, 3, 1> &po);
@@ -123,7 +119,7 @@ public:
   bool save_log_en = true;
   bool pos_output_enable_timestamp_ = true;
   std::string pos_output_format_ = "timestamp_xyz_quat";
-  int pcd_save_interval = -1, pcd_index = 0;
+  int pcd_save_interval = -1, pcd_index = 0, pcd_scan_wait_num = 0;
   int pub_scan_num = 1;
   int pub_scan_num_nominal_ = 1;
   int pub_scan_num_degraded_ = 4;
@@ -185,10 +181,6 @@ public:
   int lidar_en = 1;
   bool is_first_frame = false;
   bool aruco_landmarks_en = false;
-  bool udp_report_en = false;
-  std::string udp_target_ip_;
-  int udp_report_port_ = 0;
-  std::string udp_device_id_;
   int grid_size, patch_size, grid_n_width, grid_n_height, patch_pyrimid_level;
   int vio_min_retrieve_points_ = 45;
   bool vio_visual_spatial_coverage_gate_en_ = false;
@@ -395,9 +387,6 @@ public:
   bool lio_map_guard_hard_limit_latched_ = false;
   int lio_map_guard_recovery_frames_ = 0;
   int lio_map_guard_freeze_frames_ = 0;
-  int udp_socket_fd_ = -1;
-  struct sockaddr_in udp_target_addr_ {};
-  bool udp_socket_ready_ = false;
 
   bool adaptive_visual_selector_en = true;
   double keyframe_trans_thresh_min_ = 0.08;

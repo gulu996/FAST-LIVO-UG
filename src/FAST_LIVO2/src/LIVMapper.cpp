@@ -15,7 +15,6 @@ which is included as part of this source code package.
 #include "livo_point_time_split.h"
 #include "run_log_directory.h"
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cctype>
 #include <filesystem>
 #include <iomanip>
@@ -25,7 +24,6 @@ which is included as part of this source code package.
 #include <netinet/in.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/socket.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -169,11 +167,6 @@ LIVMapper::~LIVMapper()
   if (fout_visual_image_flow.is_open()) fout_visual_image_flow.flush();
   if (fout_livo_scan_contract.is_open()) fout_livo_scan_contract.flush();
   if (uwb_manager) uwb_manager->shutdown();
-  if (udp_socket_fd_ >= 0)
-  {
-    ::close(udp_socket_fd_);
-    udp_socket_fd_ = -1;
-  }
 }
 
 void LIVMapper::readParameters(ros::NodeHandle &nh)
@@ -480,10 +473,6 @@ void LIVMapper::readParameters(ros::NodeHandle &nh)
   nh.param<bool>("pcd_save/colmap_output_en", colmap_output_en, false);
   nh.param<double>("pcd_save/filter_size_pcd", filter_size_pcd, 0.5);
   nh.param<int>("pcd_save/max_cache_points", pcd_cache_max_points, 300000);
-  nh.param<bool>("udp_report/en", udp_report_en, false);
-  nh.param<std::string>("udp_report/target_ip", udp_target_ip_, "127.0.0.1");
-  nh.param<int>("udp_report/target_port", udp_report_port_, 9000);
-  nh.param<std::string>("udp_report/device_id", udp_device_id_, "fast_livo2");
   nh.param<vector<double>>("extrin_calib/extrinsic_T", extrinT, vector<double>());
   nh.param<vector<double>>("extrin_calib/extrinsic_R", extrinR, vector<double>());
   nh.param<vector<double>>("extrin_calib/Pcl", cameraextrinT, vector<double>());
@@ -968,7 +957,6 @@ void LIVMapper::initializeComponents(ros::NodeHandle &nh)
            visual_adaptive_covariance_k_ncc_, visual_adaptive_covariance_k_level_,
            visual_adaptive_covariance_k_photo_, visual_adaptive_covariance_scale_max_,
            IMG_POINT_COV);
-  initializeUdpReporter();
 
   p_imu->set_extrinsic(extT, extR);
   p_imu->set_gyr_cov_scale(V3D(gyr_cov, gyr_cov, gyr_cov));
@@ -1780,62 +1768,6 @@ void LIVMapper::logLioDirectionalShadow()
     fout_lio_directional_shadow.flush();
     lio_directional_shadow_pending_rows_ = 0;
   }
-}
-
-void LIVMapper::initializeUdpReporter()
-{
-  if (!udp_report_en) return;
-  if (udp_target_ip_.empty() || udp_report_port_ <= 0 || udp_report_port_ > 65535)
-  {
-    ROS_WARN("[UDP] Invalid target config, reporting disabled.");
-    udp_report_en = false;
-    return;
-  }
-
-  udp_socket_fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
-  if (udp_socket_fd_ < 0)
-  {
-    ROS_WARN("[UDP] Failed to create socket, reporting disabled.");
-    udp_report_en = false;
-    return;
-  }
-
-  udp_target_addr_ = {};
-  udp_target_addr_.sin_family = AF_INET;
-  udp_target_addr_.sin_port = htons(static_cast<uint16_t>(udp_report_port_));
-  if (::inet_pton(AF_INET, udp_target_ip_.c_str(), &udp_target_addr_.sin_addr) != 1)
-  {
-    ROS_WARN("[UDP] Invalid target IP '%s', reporting disabled.", udp_target_ip_.c_str());
-    ::close(udp_socket_fd_);
-    udp_socket_fd_ = -1;
-    udp_report_en = false;
-    return;
-  }
-
-  udp_socket_ready_ = true;
-  sendUdpMessage(std::string("DEVICE_ID ") + udp_device_id_);
-  ROS_INFO("[UDP] Reporting enabled for %s:%d", udp_target_ip_.c_str(), udp_report_port_);
-}
-
-void LIVMapper::sendUdpMessage(const std::string &message)
-{
-  if (!udp_report_en || !udp_socket_ready_ || udp_socket_fd_ < 0 || message.empty()) return;
-
-  const ssize_t sent = ::sendto(udp_socket_fd_, message.c_str(), message.size(), 0,
-                                reinterpret_cast<const sockaddr *>(&udp_target_addr_), sizeof(udp_target_addr_));
-  if (sent < 0)
-  {
-    ROS_WARN_THROTTLE(5.0, "[UDP] Failed to send packet to %s:%d.", udp_target_ip_.c_str(), udp_report_port_);
-  }
-}
-
-void LIVMapper::sendUdpPose(const Eigen::Vector3d &position)
-{
-  std::ostringstream oss;
-  oss << std::fixed << std::setprecision(6)
-      << "POSE " << ros::Time::now().toSec() << ' '
-      << position.x() << ' ' << position.y() << ' ' << position.z();
-  sendUdpMessage(oss.str());
 }
 
 void LIVMapper::initializeSubscribersAndPublishers(ros::NodeHandle &nh, image_transport::ImageTransport &it) 
@@ -2974,9 +2906,58 @@ void LIVMapper::handleLIO()
             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose() << " " << feats_undistort->points.size() << std::endl;
 }
 
-void LIVMapper::savePCD() 
+void LIVMapper::savePCD(bool final)
 {
-  if (pcd_save_en && (pcl_wait_save->points.size() > 0 || pcl_wait_save_intensity->points.size() > 0) && pcd_save_interval < 0) 
+  const size_t cached = pcl_wait_save->size() + pcl_wait_save_intensity->size();
+  if (cached == 0 || (!final && !pcd_save_en)) return;
+  const bool capacity_due = pcd_cache_max_points > 0 &&
+                            cached >= static_cast<size_t>(pcd_cache_max_points);
+  const bool interval_due = pcd_save_interval > 0 && pcd_scan_wait_num >= pcd_save_interval;
+  if (!final && !capacity_due && !interval_due) return;
+  if (pcd_save_interval >= 0 || pcd_index > 0 || capacity_due)
+  {
+    const std::string path = save_path + std::to_string(pcd_index + 1) + ".pcd";
+    const std::string temporary = path + ".tmp";
+    bool writing_started = false;
+    try
+    {
+      if (!pcl_wait_save->empty() && !pcl_wait_save_intensity->empty())
+        throw std::runtime_error("mixed RGB/intensity save buffers");
+      if (fs::exists(path) || fs::exists(temporary))
+        throw std::runtime_error("output already exists: " + path);
+      pcl::PCDWriter writer;
+      writing_started = true;
+      const int status = pcl_wait_save->empty()
+          ? writer.writeBinary(temporary, *pcl_wait_save_intensity)
+          : writer.writeBinary(temporary, *pcl_wait_save);
+      if (status != 0) throw std::runtime_error("PCD writer returned " + std::to_string(status));
+      // Same-directory hard link publishes only a complete file and never overwrites.
+      fs::create_hard_link(temporary, path);
+    }
+    catch (const std::exception &error)
+    {
+      ROS_ERROR("[PCD_SAVE_FAILED] path=%s retained_points=%zu error=%s",
+                path.c_str(), cached, error.what());
+      // Remove only our unfinished staging file so a later retry can succeed.
+      // Keep every cached point; an existing file from another run is untouched.
+      if (writing_started)
+      {
+        std::error_code cleanup_error;
+        fs::remove(temporary, cleanup_error);
+      }
+      return;
+    }
+    std::error_code cleanup_error;
+    fs::remove(temporary, cleanup_error);
+    ++pcd_index;
+    pcd_scan_wait_num = 0;
+    PointCloudXYZRGB().swap(*pcl_wait_save);
+    PointCloudXYZI().swap(*pcl_wait_save_intensity);
+    ROS_INFO("[PCD_SAVED] path=%s points=%zu final=%d capacity_due=%d interval_due=%d frame=camera_init/raw_odom",
+             path.c_str(), cached, final, capacity_due, interval_due);
+    return;
+  }
+  if (final && pcd_save_interval < 0)
   {
     //std::string raw_points_dir = std::string(ROOT_DIR) + "Log/PCD/all_raw_points.pcd";
     //std::string downsampled_points_dir = std::string(ROOT_DIR) + "Log/PCD/all_downsampled_points.pcd";
@@ -3729,12 +3710,14 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     }
 
     // Images older than the already committed state cannot be propagated.
+    // Match imu_transaction::view's strict lower bound, including sub-us
+    // differences; an epsilon here admits queries that the IMU must reject.
     // Keep an equal-time image: the scan-end LIO is deliberately dispatched
     // first and that image is then a valid zero-dt VIO event.
     mtx_buffer.lock();
     while (!img_time_buffer.empty() &&
            img_time_buffer.front() + exposure_time_init <
-               meas.last_lio_update_time - kTimeEpsilon)
+               meas.last_lio_update_time)
     {
       logVisualImageFlow(img_time_buffer.front() + exposure_time_init,
                          "image_dropped", "older_than_state");
@@ -3959,7 +3942,6 @@ void LIVMapper::publish_frame_world(const ros::Publisher &pubLaserCloudFullRes,c
   {
     int size = feats_undistort->points.size();
     PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
-    static int scan_wait_num = 0;
     
     if (need_rgb_cloud)
     {
@@ -3991,14 +3973,6 @@ void LIVMapper::publish_frame_world(const ros::Publisher &pubLaserCloudFullRes,c
       {
         *pcl_wait_save += *laserCloudWorldRGB;
       }
-      if (pcd_cache_max_points > 0 && pcl_wait_save->size() > static_cast<size_t>(pcd_cache_max_points))
-      {
-        size_t overflow = pcl_wait_save->size() - static_cast<size_t>(pcd_cache_max_points);
-        pcl_wait_save->points.erase(pcl_wait_save->points.begin(), pcl_wait_save->points.begin() + overflow);
-        pcl_wait_save->width = pcl_wait_save->points.size();
-        pcl_wait_save->height = 1;
-        pcl_wait_save->is_dense = false;
-      }
     }
     else
     {
@@ -4028,51 +4002,13 @@ void LIVMapper::publish_frame_world(const ros::Publisher &pubLaserCloudFullRes,c
       {
         *pcl_wait_save_intensity += *pcl_w_wait_pub;
       }
-      if (pcd_cache_max_points > 0 && pcl_wait_save_intensity->size() > static_cast<size_t>(pcd_cache_max_points))
-      {
-        size_t overflow = pcl_wait_save_intensity->size() - static_cast<size_t>(pcd_cache_max_points);
-        pcl_wait_save_intensity->points.erase(pcl_wait_save_intensity->points.begin(), pcl_wait_save_intensity->points.begin() + overflow);
-        pcl_wait_save_intensity->width = pcl_wait_save_intensity->points.size();
-        pcl_wait_save_intensity->height = 1;
-        pcl_wait_save_intensity->is_dense = false;
-      }
     }
 
-    scan_wait_num++;
-    
-    if ((pcl_wait_save->size() > 0 || pcl_wait_save_intensity->size() > 0) && pcd_save_interval > 0 && scan_wait_num >= pcd_save_interval)
-    {
-      pcd_index++;
-      //string all_points_dir(string(string(ROOT_DIR) + "Log/PCD/") + to_string(pcd_index) + string(".pcd"));
-      string all_points_dir(save_path + to_string(pcd_index) + string(".pcd"));
-      /*string all_points_dir(save_path + string("map_dense.pcd"));
-      string downsampled_points_dir(save_path + string("map.pcd"));
-      string downsampled_points_dir2(save_path + string("pose.pcd"));*/
-      pcl::PCDWriter pcd_writer;
-      if (pcd_save_en)
-      {
-        cout << "current scan saved to /PCD/" << all_points_dir << endl;
-        if (img_en)
-        {
-          /*pcl::PointCloud<pcl::PointXYZRGB>::Ptr downsampled_cloud(new pcl::PointCloud<pcl::PointXYZRGB>);
-          pcl::VoxelGrid<pcl::PointXYZRGB> voxel_filter;
-          voxel_filter.setInputCloud(pcl_wait_save);
-          voxel_filter.setLeafSize(filter_size_pcd, filter_size_pcd, filter_size_pcd);
-          voxel_filter.filter(*downsampled_cloud);*/
-
-          //pcd_writer.writeBinary(downsampled_points_dir, *downsampled_cloud); // Save the raw point cloud data
-          //pcd_writer.writeBinary(downsampled_points_dir2, *downsampled_cloud); 
-          pcd_writer.writeBinary(all_points_dir, *pcl_wait_save); // pcl::io::savePCDFileASCII(all_points_dir, *pcl_wait_save);
-          PointCloudXYZRGB().swap(*pcl_wait_save);    //清空缓存
-        }
-        else
-        {
-          pcd_writer.writeBinary(all_points_dir, *pcl_wait_save_intensity);
-          PointCloudXYZI().swap(*pcl_wait_save_intensity);
-        }        
-        scan_wait_num = 0;
-      }
-    }
+    ++pcd_scan_wait_num;
+    // ponytail: flush complete frames, so peak cache can exceed the threshold
+    // by one frame (or grow after failed writes). A streaming writer is needed
+    // for a strict byte-level cap.
+    savePCD(false);
   }
 
   if (save_log_en)
@@ -4160,7 +4096,6 @@ void LIVMapper::publish_odometry(const ros::Publisher &pubOdomAftMapped)
   transform.setRotation(q);
   br.sendTransform( tf::StampedTransform(transform, odomAftMapped.header.stamp, "camera_init", "aft_mapped") );
   pubOdomAftMapped.publish(odomAftMapped);
-  sendUdpPose(out_pos);
 }
 
 void LIVMapper::publish_mavros(const ros::Publisher &mavros_pose_publisher)

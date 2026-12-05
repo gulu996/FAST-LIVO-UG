@@ -1,0 +1,25 @@
+{
+  "centerline": [[0, 0, 0], [22.18, 0, 0]],
+  "anchors": [
+    {"id": 1, "s": 0, "position": [0, 0, 1.67], "los_s": [[0, 22.18]]},
+    {"id": 2, "s": 22.18, "position": [22.18, 0, 1.65], "los_s": [[0, 22.18]]}
+  ],
+  "tag_arm_body_m": [-0.16669804969022034, -0.023264907584588466, 0.1281325984185251],
+  "yaw_livo_from_uwb_deg": 0.04470021851185227,
+  "translation_livo_from_uwb_m": [-2.651523913765214, -0.6082104303905395, -0.34942656748889783],
+  "candidate_bias_m": [0.2894, 0],
+  "alignment_mode": "fixed_transform",
+  "corridor_parallel": {
+    "min_motion_m": 5.0,
+    "static_s": 1.5
+  },
+  "online_alignment": {
+    "reliability_stage": "V0",
+    "tag_height_above_floor_m": 0.458,
+    "initial_floor_z_m": 0.0,
+    "height_uncertainty_m": 0.02,
+    "static_window_s": 3.0,
+    "timeout_s": 120.0
+  },
+  "evidence": "UWB3_RELATIVE_LIVOX_ZERO_SHIFT_TIME_UNVERIFIED"
+}

@@ -1,0 +1,34 @@
+<launch>
+  <!-- Offline camera-LiDAR validation; no hardware drivers or absolute factors. -->
+  <arg name="output_root" />
+  <arg name="calibrated" default="true" />
+  <arg name="visual" default="true" />
+  <arg name="rviz" default="false" />
+  <param name="use_sim_time" value="true" />
+  <param name="/fast_livo/run_log_directory" value="__PENDING__" />
+  <rosparam command="load" file="$(find fast_livo)/config/mid360_mvs_20261126/mid360.yaml" />
+  <group if="$(arg calibrated)">
+    <rosparam command="load" file="$(find fast_livo)/config/mid360_mvs_20261126/camera_lidar_extrinsics_20261126.yaml" />
+  </group>
+  <param name="common/img_en" value="$(eval 1 if arg('visual') else 0)" type="int" />
+  <param name="gnss_fusion/enable" value="false" />
+  <param name="gnss/input_mode" value="disabled" />
+  <param name="uwb/input_mode" value="disabled" />
+  <param name="rtk_backend/uwb_factor_backend_en" value="false" />
+  <param name="rtk_backend/uwb_diagnostics_en" value="false" />
+  <param name="udp_report/en" value="false" />
+  <param name="landmark/enable" value="false" />
+  <param name="pcd_save/pcd_save_en" value="false" />
+  <param name="pcd_save/global_map_pub" value="false" />
+  <param name="pcd_save/save_log_en" value="true" />
+  <param name="publish/visionpro_frame_en" value="true" />
+  <param name="diagnostics/livo_scan_contract_en" value="true" />
+  <node pkg="fast_livo" type="fastlivo_mapping" name="laserMapping" launch-prefix="env LD_PRELOAD=/lib/x86_64-linux-gnu/libusb-1.0.so.0" output="screen" required="true">
+    <param name="save_path" value="$(arg output_root)" />
+    <param name="use_gnss_fusion_enable" value="true" />
+    <rosparam file="$(find fast_livo)/config/mid360_mvs_20261126/camera_pinhole_mid360.yaml" />
+  </node>
+  <group if="$(arg rviz)">
+    <node pkg="rviz" type="rviz" name="validation_rviz" args="-d $(find fast_livo)/config/mid360_mvs_20261126/fast_livo2.rviz" />
+  </group>
+</launch>

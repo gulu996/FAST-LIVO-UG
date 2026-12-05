@@ -167,6 +167,10 @@ class TunnelSelector:
                                 uncertainty=event.get("time_uncertainty_s",0.),
                                 tag=tag, offset=inferred-along, variance=(dist/inferred*.1)**2)
 
+    def _event_time_ok(self, event, node_t):
+        stamp = event.get("t")
+        return isinstance(stamp, (int, float)) and math.isfinite(stamp) and abs(stamp-node_t) <= .05+1e-8
+
     def step(self, node, t, p_body_xyz, rotation_body_to_world, events):
         """Caller supplies bounded-arrival events and TAG positions at the declared measurement times."""
         if not math.isfinite(t) or t <= self.last_t or node <= self.last_node:
@@ -208,7 +212,7 @@ class TunnelSelector:
             if type(k) is not int or k not in self.anchor:
                 record["reason"] = "UNKNOWN_ANCHOR"
                 continue
-            if not isinstance(stamp, (int, float)) or not math.isfinite(stamp) or abs(stamp-t) > .05+1e-8:
+            if not self._event_time_ok(e, t):
                 record["reason"] = "TIME_ASSOCIATION"
                 continue
             session = e.get("session")

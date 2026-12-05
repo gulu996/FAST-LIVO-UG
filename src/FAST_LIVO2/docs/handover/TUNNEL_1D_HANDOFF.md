@@ -2,9 +2,13 @@
 
 **这是可离线执行的研究版本。** 当前最值得实测的是，目标隧道里的同一前后站对能否持续覆盖至少 2 m 或 2 s，以及车辆过岔口时使用的中心线切向是否与实际支路一致。真实设备定位精度仍待独立验证。
 
+## 当前本机冻结入口
+
+22.18 m 直走廊双 UWB3 使用 `tools/tunnel_1d/uwb3_corridor_experiment.json` 作为本机配置模板。现场显式执行 `bash tools/tunnel_1d/start_uwb3_experiment.sh corridor_parallel`，需要变更标高或站点时提供核过的配置副本作为第二个参数。先按诊断静止，再沿两站连线的平行方向单向走约 5 m。配置路径、回放模式、日志和 RViz 见[当前操作说明](../../tools/tunnel_1d/README.md#本机现场操作)。新模式保持 `TIME_UNVERIFIED`；生产 UWB 默认关闭。室内 UDP 可独立选择原始 LIVO 或实验输出，用固定的虚拟经纬高和变化的相对坐标。[UDP 操作说明](../../tools/udp_report/README.md)
+
 ## 从什么版本开始
 
-Git 根目录为 catkin 工作区，本文位于 `src/FAST_LIVO2/docs/handover/`。本分支 `feat/tunnel-1d-offline-20261128` 基于已冻结的 `34d04cabf83dd96a2082893377364810f064c2d0`（标签 `gnss-uwb-sim-validated-20261122`）。FRAME7 安全前置提交为 `db9eb3c80e50315d3c5519c31beef023259b3bbf`，经本次编译和回归的 tunnel 代码提交为 `32f1b9321d900eb217ee76a3c54cfcf80fa0f542`。本文后的文档提交不改计算行为。在检出目录运行 `git rev-parse HEAD` 可获该检出的精确版本。
+Git 根目录为 catkin 工作区，本文位于 `src/FAST_LIVO2/docs/handover/`。分支 `feat/tunnel-1d-offline-20261128` 基于已冻结的 `34d04cabf83dd96a2082893377364810f064c2d0`（标签 `gnss-uwb-sim-validated-20261122`）。FRAME7 安全前置提交为 `db9eb3c80e50315d3c5519c31beef023259b3bbf`，离线标量图初版为 `32f1b9321d900eb217ee76a3c54cfcf80fa0f542`。在检出目录运行 `git rev-parse HEAD` 可获该检出的精确版本。
 
 | 入口 | 输入、约束与输出 |
 |---|---|

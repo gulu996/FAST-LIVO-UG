@@ -34,6 +34,13 @@ int main()
     const auto prior = state;
     const auto before = imu.causalCaptureSnapshot();
     std::deque<sensor_msgs::ImuConstPtr> received;
+    // A near-equal older image is still older; the scheduler must discard it.
+    check(imu_transaction::view(received, imu, anchor).ready,
+          "equal-time image remains a valid zero-dt query");
+    bool stale_rejected = false;
+    try { imu_transaction::view(received, imu, anchor - 5e-7); }
+    catch (const std::invalid_argument &) { stale_rejected = true; }
+    check(stale_rejected, "sub-microsecond backward query must be rejected");
     check(!imu_transaction::view(received, imu, 10.102).ready, "missing support must wait");
     received.push_back(sample(10.105));
     const auto view = imu_transaction::view(received, imu, 10.102);
