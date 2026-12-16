@@ -31,11 +31,11 @@ rtk_backend:
   raw_odom_buffer_seconds: 5.0
   max_raw_odom_interpolation_gap_s: 0.15
   reuse_existing_node_time_diff_s: 0.02
-  gnss_node_min_interval_s: 0.20
+  gnss_node_min_interval_s: 1.0  # 秒，限制相关测量的入图频率
   max_active_states: 300
 
   alignment_min_pairs: 20
-  alignment_min_baseline_m: 8.0
+  alignment_min_baseline_m: 15.0  # 米，按有效配对的水平跨度判断
   alignment_max_pair_time_diff_s: 0.05
   alignment_max_rmse_m: 0.5
 

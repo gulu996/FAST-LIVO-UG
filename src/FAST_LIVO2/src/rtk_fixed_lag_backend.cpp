@@ -271,34 +271,18 @@ RtkFixedLagBackend::RtkFixedLagBackend(ros::NodeHandle &nh) {
       << config_.gnss_recovery_fixed_max_gap_s
       << " recovery_float_factor_rate_hz="
       << config_.gnss_recovery_float_factor_rate_hz
-      << " reacquisition_en=" << config_.gnss_reacquisition_en
+      << " reacquisition_en=" << useLegacyGnssReacquisition()
       << " reacquisition_consistency_m="
       << config_.gnss_reacquisition_consistency_m
       << " result_pose_lever_arm_body_m=["
       << config_.result_pose_lever_arm_body_m.transpose() << "]");
   ROS_INFO_STREAM(
-      "[RTK_BACKEND] LIVO Pose3 sigmas [rotation xyz, translation xyz]=["
-      << (config_.uwb_factor_backend_en
-              ? config_.livo_uwb_rotation_sigma_rad
-              : config_.livo_rotation_sigma_rad)
-      << " "
-      << (config_.uwb_factor_backend_en
-              ? config_.livo_uwb_rotation_sigma_rad
-              : config_.livo_rotation_sigma_rad)
-      << " "
-      << (config_.uwb_factor_backend_en
-              ? config_.livo_uwb_rotation_sigma_rad
-              : config_.livo_rotation_sigma_rad)
-      << " "
-      << config_.livo_translation_sigma_m << " "
-      << (config_.uwb_factor_backend_en
-              ? config_.livo_lateral_vertical_sigma_m
-              : config_.livo_translation_sigma_m)
-      << " "
-      << (config_.uwb_factor_backend_en
-              ? config_.livo_lateral_vertical_sigma_m
-              : config_.livo_translation_sigma_m)
-      << "]");
+      "[RTK_BACKEND] LIVO Pose3 sigmas at dt=1s [rotation xyz, translation xyz]=["
+      << livoProcessSigmas(1.0).transpose() << "] continuous_time="
+      << (gnss_factor_enabled_ && config_.livo_continuous_time_noise_en)
+      << " multipath_xy_z_m=" << config_.gnss_multipath_sigma_xy_m << ","
+      << config_.gnss_multipath_sigma_z_m
+      << " degraded_floor_scale=" << config_.gnss_degraded_floor_scale);
   if (config_.uwb_factor_backend_en) {
     ROS_INFO_STREAM(
         "[UWB_FACTOR_BACKEND] topic=" << config_.uwb_range_topic
@@ -464,6 +448,24 @@ void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
   params.param("reuse_existing_node_time_diff_s",
                config_.reuse_existing_node_time_diff_s,
                config_.reuse_existing_node_time_diff_s);
+  params.param("livo_continuous_time_noise_en",
+               config_.livo_continuous_time_noise_en, config_.livo_continuous_time_noise_en);
+  params.param("livo_translation_sigma_per_sqrt_s_m",
+               config_.livo_translation_sigma_per_sqrt_s_m,
+               config_.livo_translation_sigma_per_sqrt_s_m);
+  params.param("livo_rotation_sigma_per_sqrt_s_rad",
+               config_.livo_rotation_sigma_per_sqrt_s_rad,
+               config_.livo_rotation_sigma_per_sqrt_s_rad);
+  params.param("gnss_multipath_sigma_xy_m",
+               config_.gnss_multipath_sigma_xy_m, config_.gnss_multipath_sigma_xy_m);
+  params.param("gnss_multipath_sigma_z_m",
+               config_.gnss_multipath_sigma_z_m, config_.gnss_multipath_sigma_z_m);
+  params.param("gnss_degraded_floor_scale",
+               config_.gnss_degraded_floor_scale, config_.gnss_degraded_floor_scale);
+  params.param("gnss_limit_factor_rate",
+               config_.gnss_limit_factor_rate, config_.gnss_limit_factor_rate);
+  params.param("alignment_outlier_floor_m",
+               config_.alignment_outlier_floor_m, config_.alignment_outlier_floor_m);
   params.param("gnss_node_min_interval_s",
                config_.gnss_node_min_interval_s,
                config_.gnss_node_min_interval_s);
@@ -514,6 +516,9 @@ void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
                config_.gnss_recovery_float_factor_rate_hz);
   params.param("gnss_reacquisition_en", config_.gnss_reacquisition_en,
                config_.gnss_reacquisition_en);
+  if (gnss_factor_enabled_ && config_.gnss_reacquisition_en && !useLegacyGnssReacquisition())
+    ROS_WARN("[RTK_BACKEND] Ignoring legacy GNSS reacquisition under continuous-time "
+             "or multipath noise. The absolute residual gate stays active.");
   params.param("gnss_reacquisition_consistency_m",
                config_.gnss_reacquisition_consistency_m,
                config_.gnss_reacquisition_consistency_m);
@@ -744,11 +749,8 @@ void RtkFixedLagBackend::validateParameters() const {
       config_.max_raw_odom_interpolation_gap_s <= 0.0 ||
       config_.reuse_existing_node_time_diff_s < 0.0 ||
       config_.max_active_states <= 0 ||
-      (gnss_factor_enabled_ && (config_.gnss_node_min_interval_s <= 0.0 ||
-      config_.alignment_min_pairs < 2 ||
-      config_.alignment_min_baseline_m <= 0.0 ||
+      (gnss_factor_enabled_ && (config_.alignment_min_pairs < 2 ||
       config_.alignment_max_pair_time_diff_s < 0.0 ||
-      config_.alignment_max_rmse_m <= 0.0 ||
       config_.min_gnss_sigma_xy_m <= 0.0 ||
       config_.min_gnss_sigma_z_m <= 0.0 ||
       config_.max_gnss_sigma_xy_m < config_.min_gnss_sigma_xy_m ||
@@ -762,8 +764,7 @@ void RtkFixedLagBackend::validateParameters() const {
       config_.gnss_recovery_initial_sigma_scale < 1.0 ||
       config_.gnss_recovery_fixed_confirm_factors <= 0 ||
       config_.gnss_recovery_fixed_max_gap_s <= 0.0 ||
-      config_.gnss_recovery_float_factor_rate_hz < 0.0 ||
-      config_.max_gnss_residual_m <= 0.0 || config_.max_gnss_nis <= 0.0)) ||
+      config_.gnss_recovery_float_factor_rate_hz < 0.0)) ||
       config_.livo_translation_sigma_m <= 0.0 ||
       config_.livo_lateral_vertical_sigma_m <= 0.0 ||
       config_.livo_rotation_sigma_rad <= 0.0 ||
@@ -776,9 +777,26 @@ void RtkFixedLagBackend::validateParameters() const {
       config_.flush_interval_s <= 0.0) {
     throw std::invalid_argument("invalid non-positive rtk_backend parameter");
   }
+  if (gnss_factor_enabled_) {
+    for (double value : {config_.gnss_node_min_interval_s, config_.alignment_min_baseline_m,
+                         config_.alignment_max_rmse_m, config_.max_gnss_nis,
+                         config_.max_gnss_residual_m, config_.gnss_degraded_floor_scale,
+                         config_.livo_translation_sigma_per_sqrt_s_m,
+                         config_.livo_rotation_sigma_per_sqrt_s_rad}) {
+      if (!std::isfinite(value) || value <= 0.0)
+        throw std::invalid_argument("GNSS noise, intervals and gates must be finite and positive");
+    }
+    for (double value : {config_.gnss_multipath_sigma_xy_m, config_.gnss_multipath_sigma_z_m,
+                         config_.alignment_outlier_floor_m}) {
+      if (!std::isfinite(value) || value < 0.0)
+        throw std::invalid_argument("GNSS floors must be finite and nonnegative");
+    }
+    if (config_.gnss_degraded_floor_scale > 1.0)
+      throw std::invalid_argument("gnss_degraded_floor_scale must be in (0,1]");
+  }
   if (gnss_factor_enabled_ && (!std::isfinite(config_.gnss_reacquisition_consistency_m) ||
       config_.gnss_reacquisition_consistency_m <= 0.0 ||
-      (config_.gnss_reacquisition_en &&
+      (useLegacyGnssReacquisition() &&
        (!std::isfinite(config_.gnss_recovery_gap_threshold_s) ||
         config_.gnss_recovery_gap_threshold_s <= 0.0 ||
         config_.gnss_recovery_fixed_confirm_factors < 2 ||
@@ -850,7 +868,8 @@ void RtkFixedLagBackend::validateParameters() const {
 }
 
 void RtkFixedLagBackend::setupRos(ros::NodeHandle &nh) {
-  if (config_.uwb_factor_backend_en && config_.uwb_adaptive_noise_en)
+  if ((config_.uwb_factor_backend_en && config_.uwb_adaptive_noise_en) ||
+      (gnss_factor_enabled_ && config_.gnss_degraded_floor_scale < 1.0))
     lio_diagnostics_subscriber_ = nh.subscribe(config_.raw_odom_topic + "/diagnostics", 100,
         &RtkFixedLagBackend::lioDiagnosticsCallback, this);
   raw_odom_subscriber_ = nh.subscribe(config_.raw_odom_topic, 500,
@@ -1190,7 +1209,7 @@ void RtkFixedLagBackend::lioDiagnosticsCallback(
   for (const auto &status : message->status) {
     if (status.name != "fast_livo/lio_degeneracy") continue;
     for (const auto &kv : status.values) {
-      // Only LIO-level degradation or hold should override conservative UWB weighting.
+      // Only LIO degradation or hold can increase absolute measurement weight.
       // A rolled-back VIO frame (visual_innovation_rejected) leaves healthy LIO intact.
       if (kv.key != "is_degenerate" && kv.key != "map_frozen" &&
           kv.key != "lio_hold_active") continue;
@@ -1207,7 +1226,7 @@ void RtkFixedLagBackend::lioDiagnosticsCallback(
 
 bool RtkFixedLagBackend::lioDegradedAt(const ros::Time &stamp) const {
   // The two ROS streams may arrive out of order. Never borrow future flags
-  // or keep boosting ranges across a diagnostic dropout.
+  // or keep boosting absolute measurements across a diagnostic dropout.
   auto it = lio_health_.upper_bound(stamp);
   if (it == lio_health_.begin()) return false;
   --it;
@@ -1365,6 +1384,17 @@ gtsam::Vector3 RtkFixedLagBackend::gnssBaseSigmas(
                          *quality_scale * *satellite_scale);
 }
 
+gtsam::Vector3 RtkFixedLagBackend::gnssEffectiveSigmas(
+    const GnssMeasurement &measurement) const {
+  // Receiver quality and recovery apply to the reported uncertainty. Local
+  // multipath is independent of that report, even for authoritative fixes.
+  const auto base = clampGnssSigmas(measurement.sigmas, measurement.recovery_sigma_scale);
+  const double scale = lioDegradedAt(measurement.stamp) ? config_.gnss_degraded_floor_scale : 1.0;
+  const double xy = scale * config_.gnss_multipath_sigma_xy_m;
+  return {std::hypot(base.x(), xy), std::hypot(base.y(), xy),
+          std::hypot(base.z(), scale * config_.gnss_multipath_sigma_z_m)};
+}
+
 double RtkFixedLagBackend::updateGnssRecoverySigmaScale(
     const ros::Time &stamp) {
   const std::int64_t stamp_ns = stampNanoseconds(stamp);
@@ -1463,7 +1493,7 @@ bool RtkFixedLagBackend::confirmGnssReacquisition(
   const std::int64_t stamp_ns = stampNanoseconds(measurement.stamp);
   const double accepted_gap_s =
       static_cast<double>(stamp_ns - last_added_gnss_factor_stamp_ns_) / 1e9;
-  if (!config_.gnss_reacquisition_en ||
+  if (!useLegacyGnssReacquisition() ||
       last_added_gnss_factor_stamp_ns_ < 0 ||
       accepted_gap_s <= config_.gnss_recovery_gap_threshold_s ||
       measurement.raw_quality != fast_livo::GnssStatus::RTK_FIXED ||
@@ -1904,9 +1934,30 @@ bool RtkFixedLagBackend::tryFinishAlignment() {
           static_cast<std::size_t>(config_.alignment_min_pairs)) {
     return alignment_.valid;
   }
-  const AlignmentResult candidate = estimateSe2Alignment(alignment_pairs_);
+  AlignmentResult candidate = estimateSe2Alignment(alignment_pairs_);
+  if (config_.alignment_outlier_floor_m > 0.0 && candidate.valid &&
+      candidate.baseline_m >= config_.alignment_min_baseline_m) {
+    // Only already paired observations enter the fit. Keep the input cutoff
+    // even if its last pair is trimmed, so no startup fix is recycled.
+    const gtsam::Pose3 fit(gtsam::Rot3::Rz(candidate.yaw_rad), candidate.translation);
+    const auto residual = [&](const AlignmentPair &pair) {
+      return (fit.transformFrom(pair.odom_position) - pair.enu_position).norm();
+    };
+    std::vector<double> errors;
+    errors.reserve(alignment_pairs_.size());
+    for (const auto &pair : alignment_pairs_) errors.push_back(residual(pair));
+    auto middle = errors.begin() + errors.size() / 2;
+    std::nth_element(errors.begin(), middle, errors.end());
+    const double cutoff = std::max(config_.alignment_outlier_floor_m, 2.5 * *middle);
+    std::vector<AlignmentPair> inliers;
+    for (const auto &pair : alignment_pairs_)
+      if (residual(pair) <= cutoff) inliers.push_back(pair);
+    if (inliers.size() != alignment_pairs_.size())
+      candidate = estimateSe2Alignment(inliers);
+  }
   alignment_ = candidate;
   if (!candidate.valid ||
+      candidate.pair_count < static_cast<std::size_t>(config_.alignment_min_pairs) ||
       candidate.baseline_m < config_.alignment_min_baseline_m) {
     alignment_.valid = false;
     return false;
@@ -1947,6 +1998,7 @@ bool RtkFixedLagBackend::tryFinishAlignment() {
          << " rmse=" << candidate.rmse_m
          << " pairs=" << candidate.pair_count
          << " baseline=" << candidate.baseline_m
+         << " trimmed=" << alignment_pairs_.size() - candidate.pair_count
          << " last_used_alignment_gnss_stamp_ns="
          << alignment_last_used_gnss_stamp_ns_ << " precision=17";
   queueTextEvent("ALIGNMENT_SUCCESS", detail.str());
@@ -2035,17 +2087,16 @@ bool RtkFixedLagBackend::initializeGraph(const RawOdomSample &sample) {
   return true;
 }
 
-bool RtkFixedLagBackend::createGraphNode(const RawOdomSample &sample,
-                                         const std::string &trigger,
-                                         gtsam::Key *created_key) {
-  if (!initialized_ || backend_halted_ || keyframes_.empty()) return false;
-  const Keyframe previous = keyframes_.back();
-  if (sample.stamp <= previous.stamp) return false;
-
-  const gtsam::Pose3 relative = previous.raw_pose.between(sample.pose);
-  const gtsam::Pose3 initial = previous.optimized_pose.compose(relative);
-  const gtsam::Key key = gtsam::Symbol('x', next_keyframe_id_);
+gtsam::Vector6 RtkFixedLagBackend::livoProcessSigmas(double dt) const {
   gtsam::Vector6 sigmas;
+  if (gnss_factor_enabled_ && config_.livo_continuous_time_noise_en) {
+    // Integrate white process variance over the actual edge duration. Bound
+    // near-coincident stamps to avoid ill-conditioned information matrices.
+    const double root_dt = std::sqrt(std::max(1e-6, dt));
+    sigmas.head<3>().setConstant(config_.livo_rotation_sigma_per_sqrt_s_rad * root_dt);
+    sigmas.tail<3>().setConstant(config_.livo_translation_sigma_per_sqrt_s_m * root_dt);
+    return sigmas;
+  }
   // GTSAM Pose3 tangent order: rotation xyz followed by translation xyz.
   const double rotation_sigma = config_.uwb_factor_backend_en
                                     ? config_.livo_uwb_rotation_sigma_rad
@@ -2060,13 +2111,26 @@ bool RtkFixedLagBackend::createGraphNode(const RawOdomSample &sample,
   // A range-triggered graph split must not inject another full keyframe
   // of process noise. Integrate the same variance over the same duration.
   if (!gnss_factor_enabled_ && config_.uwb_factor_backend_en && config_.uwb_adaptive_noise_en) {
-    const double dt = (sample.stamp - previous.stamp).toSec();
     sigmas.head<3>() *= std::sqrt(dt / config_.keyframe_max_interval_s);
     // A free 3-D tag has no privileged corridor axis. Specify the expected
     // LIVO random-walk error over one lag in metres, independently of UWB Hz.
     sigmas.tail<3>().setConstant(config_.uwb_livo_sigma_per_lag_m *
                                  std::sqrt(dt / config_.lag_seconds));
   }
+  return sigmas;
+}
+
+bool RtkFixedLagBackend::createGraphNode(const RawOdomSample &sample,
+                                         const std::string &trigger,
+                                         gtsam::Key *created_key) {
+  if (!initialized_ || backend_halted_ || keyframes_.empty()) return false;
+  const Keyframe previous = keyframes_.back();
+  if (sample.stamp <= previous.stamp) return false;
+
+  const gtsam::Pose3 relative = previous.raw_pose.between(sample.pose);
+  const gtsam::Pose3 initial = previous.optimized_pose.compose(relative);
+  const gtsam::Key key = gtsam::Symbol('x', next_keyframe_id_);
+  const auto sigmas = livoProcessSigmas((sample.stamp - previous.stamp).toSec());
   const auto noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
 
   gtsam::NonlinearFactorGraph factors;
@@ -2202,28 +2266,26 @@ void RtkFixedLagBackend::processPendingGnss() {
     double association_dt_s = std::numeric_limits<double>::infinity();
     Keyframe *keyframe =
         findReusableKeyframe(measurement->stamp, &association_dt_s);
+    const auto measurement_ns = stampNanoseconds(measurement->stamp);
+    if (!keyframe && measurement->stamp <= keyframes_.back().stamp) {
+      rejectGnss(kGnssLateOutOfOrder, 0.0, 0.0, &measurement->stamp);
+      last_processed_gnss_stamp_ns_ = measurement_ns;
+      measurement = pending_factor_gnss_.erase(measurement);
+      continue;
+    }
+    // Reusing a motion node must not bypass the measurement correlation interval.
+    const auto tooSoon = [&](std::int64_t last_ns) {
+      return last_ns >= 0 && (measurement_ns - last_ns) * 1e-9 < config_.gnss_node_min_interval_s;
+    };
+    if ((!keyframe && tooSoon(last_gnss_triggered_node_stamp_ns_)) ||
+        (config_.gnss_limit_factor_rate && tooSoon(last_added_gnss_factor_stamp_ns_))) {
+      rejectGnss(kGnssRateLimited, 0.0, 0.0, &measurement->stamp);
+      last_processed_gnss_stamp_ns_ = measurement_ns;
+      measurement = pending_factor_gnss_.erase(measurement);
+      continue;
+    }
     bool node_created = false;
     if (!keyframe) {
-      if (measurement->stamp <= keyframes_.back().stamp) {
-        rejectGnss(kGnssLateOutOfOrder, 0.0, 0.0,
-                   &measurement->stamp);
-        last_processed_gnss_stamp_ns_ = stampNanoseconds(measurement->stamp);
-        measurement = pending_factor_gnss_.erase(measurement);
-        continue;
-      }
-      const std::int64_t measurement_ns = stampNanoseconds(measurement->stamp);
-      if (last_gnss_triggered_node_stamp_ns_ >= 0 &&
-          static_cast<double>(measurement_ns -
-                              last_gnss_triggered_node_stamp_ns_) *
-                  1e-9 <
-              config_.gnss_node_min_interval_s) {
-        rejectGnss(kGnssRateLimited, 0.0, 0.0,
-                   &measurement->stamp);
-        last_processed_gnss_stamp_ns_ = measurement_ns;
-        measurement = pending_factor_gnss_.erase(measurement);
-        continue;
-      }
-
       gtsam::Key created_key = 0;
       if (!createGraphNode(
               RawOdomSample{measurement->stamp, interpolated_raw_pose}, "gnss",
@@ -2296,8 +2358,7 @@ bool RtkFixedLagBackend::addGnssFactor(
   GnssMeasurement effective_measurement = measurement;
   effective_measurement.recovery_sigma_scale =
       updateGnssRecoverySigmaScale(measurement.stamp);
-  effective_measurement.sigmas = clampGnssSigmas(
-      measurement.sigmas, effective_measurement.recovery_sigma_scale);
+  effective_measurement.sigmas = gnssEffectiveSigmas(effective_measurement);
   const bool starts_recovery =
       last_added_gnss_factor_stamp_ns_ >= 0 &&
       static_cast<double>(measurement_stamp_ns -
@@ -3279,7 +3340,7 @@ void RtkFixedLagBackend::publishLocalizationQuality() {
       : "no persistent conflict detected; independent absolute verification still absent");
   add(absolute, "automatic_graph_replacement", "DISABLED_NO_PRODUCTION_PATH");
   add(absolute, "automatic_anchor_isolation", "NONE_DIAGNOSTIC_ONLY");
-  add(absolute, "legacy_gnss_residual_reacquisition_enabled", config_.gnss_reacquisition_en);
+  add(absolute, "legacy_gnss_residual_reacquisition_enabled", useLegacyGnssReacquisition());
   add(absolute, "legacy_reacquisition_scope", "optional existing absolute-residual bypass only; not graph replacement or trust recovery");
   array.status.push_back(absolute);
   quality_publisher_.publish(array);

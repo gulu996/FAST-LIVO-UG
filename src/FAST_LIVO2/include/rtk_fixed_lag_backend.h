@@ -115,6 +115,14 @@ struct BackendConfig {
   double raw_odom_buffer_seconds = 5.0;
   double max_raw_odom_interpolation_gap_s = 0.15;
   double reuse_existing_node_time_diff_s = 0.02;
+  bool livo_continuous_time_noise_en = false;
+  double livo_translation_sigma_per_sqrt_s_m = 0.008;
+  double livo_rotation_sigma_per_sqrt_s_rad = 0.0004;
+  double gnss_multipath_sigma_xy_m = 0.0;
+  double gnss_multipath_sigma_z_m = 0.0;
+  double gnss_degraded_floor_scale = 1.0;
+  bool gnss_limit_factor_rate = false;
+  double alignment_outlier_floor_m = 0.0;
   double gnss_node_min_interval_s = 0.20;
   int max_active_states = 300;
   int alignment_min_pairs = 20;
@@ -299,6 +307,12 @@ class RtkFixedLagBackend {
   bool gnssRecoveryFloatFactorRateLimited(
       const GnssMeasurement &measurement) const;
   void commitGnssRecoveryAcceptedFactor(const GnssMeasurement &measurement);
+  // The legacy recovery experiment can bypass the absolute residual gate.
+  // Never combine that exception with integrated or inflated noise.
+  bool useLegacyGnssReacquisition() const {
+    return config_.gnss_reacquisition_en && !config_.livo_continuous_time_noise_en &&
+           config_.gnss_multipath_sigma_xy_m == 0.0 && config_.gnss_multipath_sigma_z_m == 0.0;
+  }
   bool confirmGnssReacquisition(const GnssMeasurement &measurement,
                                const gtsam::Vector3 &residual, double nis);
   void uwbRangeCallback(
@@ -319,6 +333,8 @@ class RtkFixedLagBackend {
   void appendGravityConsistencyFactor(gtsam::Key key,
                                        const gtsam::Pose3 &raw_pose,
                                        gtsam::NonlinearFactorGraph &factors) const;
+  gtsam::Vector6 livoProcessSigmas(double dt) const;
+  gtsam::Vector3 gnssEffectiveSigmas(const GnssMeasurement &measurement) const;
   bool createGraphNode(const RawOdomSample &sample,
                        const std::string &trigger,
                        gtsam::Key *created_key);

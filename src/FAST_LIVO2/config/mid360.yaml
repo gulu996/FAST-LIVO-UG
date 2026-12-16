@@ -271,6 +271,28 @@ uav:
   imu_rate_odom: false
   gravity_align_en: true
 
+rtk_backend:
+  # 1 s 入图间隔与 15 m 对齐基线由后加载的 rtk_fixed_lag_backend_mid360.yaml 设置。
+  # GNSS 模式按实际边时长积分方差，标准差单位 m/√s、rad/√s。
+  # 关闭后恢复旧版逐边固定噪声；纯 UWB 始终沿用原模型。
+  livo_continuous_time_noise_en: true
+  livo_translation_sigma_per_sqrt_s_m: 0.008
+  livo_rotation_sigma_per_sqrt_s_rad: 0.0004
+  # 仅初始姿态先验约束倾角，避免每帧重复使用同一重力估计。
+  livo_gravity_consistency_en: false
+  # 形式协方差保留；多径标准差与接收机标准差按平方和开根号合成。
+  # 同一有效协方差用于 NIS 和 Huber 因子，复用运动节点也执行 GNSS 限频。
+  gnss_multipath_sigma_xy_m: 0.25
+  gnss_multipath_sigma_z_m: 0.40
+  gnss_limit_factor_rate: true
+  # 1.0 关闭联动。0.5 s 内的 LIO 退化、冻结或保持仅缩放多径项；
+  # 无诊断、过期或仅视觉回滚均保持保守权重。
+  # 连续时间或附加多径噪声启用时，旧重捕获开关无效，3 m 残差门始终生效。
+  gnss_degraded_floor_scale: 0.8
+  gnss_reacquisition_en: false
+  # 起步剔除大于 max(本下限, 2.5 倍中位残差) 的配对，0 恢复普通最小二乘。
+  alignment_outlier_floor_m: 0.5
+
 gnss_fusion:
   enable: true # MID360自采数据的GNSS固定时滞后端总开关
 

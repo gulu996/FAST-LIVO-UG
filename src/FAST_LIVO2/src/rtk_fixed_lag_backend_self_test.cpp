@@ -241,6 +241,7 @@ struct RtkFixedLagBackendSelfTestAccess {
     b.config_.save_results = b.config_.save_text_log = false;
     b.config_.uwb_factor_backend_en = b.config_.uwb_align = true;
     b.config_.uwb_adaptive_noise_en = true;
+    b.config_.livo_continuous_time_noise_en = true;
     b.config_.raw_odom_gravity_aligned = true;
     b.config_.uwb_tag_lever_arm_body_m = {0.3, 0.1, 0.0};
     b.config_.uwb_alignment_min_samples = 60;
@@ -524,6 +525,118 @@ struct RtkFixedLagBackendSelfTestAccess {
     backend.initialized_ = true;
   }
 
+  static void runGnssNoiseChecks() {
+    auto check = [](bool ok, const char *message) {
+      if (!ok) throw std::runtime_error(message);
+    };
+    RtkFixedLagBackend b;
+    auto &c = b.config_;
+    c.enable = c.save_results = c.save_text_log = false;
+    c.livo_continuous_time_noise_en = true;
+    c.gnss_multipath_sigma_xy_m = 0.25;
+    c.gnss_multipath_sigma_z_m = 0.40;
+    c.gnss_degraded_floor_scale = 0.8;
+    c.gnss_limit_factor_rate = true;
+    c.gnss_node_min_interval_s = 1.0;
+    c.alignment_outlier_floor_m = 0.5;
+    c.alignment_min_pairs = 20;
+    c.alignment_min_baseline_m = 15.0;
+    b.validateParameters();
+
+    const auto variance = [&](int hz) -> gtsam::Vector6 {
+      return 10 * hz * b.livoProcessSigmas(1.0 / hz).array().square().matrix();
+    };
+    check(variance(1).isApprox(variance(5), 1e-12) &&
+              std::abs(variance(5)[0] - 10 * 0.0004 * 0.0004) < 1e-14 &&
+              std::abs(variance(5)[3] - 10 * 0.008 * 0.008) < 1e-14 &&
+              b.livoProcessSigmas(1e-9).minCoeff() > 0,
+          "10 s integrated variance changed with node frequency");
+
+    // An isolated false Fixed must neither rotate the fit nor supply its span.
+    const auto yaw = gtsam::Rot3::Rz(0.4);
+    for (int i = 0; i <= 20; ++i) {
+      const gtsam::Point3 p(i, 0, 0);
+      b.alignment_pairs_.push_back({p, yaw.rotate(p), i + 1});
+    }
+    b.alignment_pairs_.back().enu_position.y() += 14;
+    c.alignment_min_baseline_m = 20;
+    check(!b.tryFinishAlignment(), "trimmed pair supplied the alignment baseline");
+    c.alignment_min_baseline_m = 15;
+    check(b.tryFinishAlignment() && b.alignment_.pair_count == 20 &&
+              std::abs(b.alignment_.yaw_rad - 0.4) < 1e-10 &&
+              b.alignment_last_used_gnss_stamp_ns_ == 21,
+          "startup outlier corrupted yaw or was recycled into the graph");
+
+    RtkFixedLagBackend::GnssMeasurement fix;
+    fix.raw_quality = fast_livo::GnssStatus::RTK_FIXED;
+    fix.covariance_authoritative = true;
+    fix.sigmas = fix.reported_sigmas = gtsam::Vector3::Constant(0.03);
+    fix.stamp = ros::Time(10, 0);
+    b.lio_health_[fix.stamp] = true;
+    check(std::abs(b.gnssEffectiveSigmas(fix).x() - std::hypot(0.03, 0.20)) < 1e-12,
+          "degradation changed the reported noise or failed to reduce the floor");
+    fix.stamp = ros::Time(11, 0);
+    check(std::abs(b.gnssEffectiveSigmas(fix).x() - std::hypot(0.03, 0.25)) < 1e-12,
+          "expired health report still boosts GNSS");
+    b.initial_map_to_odom_ = gtsam::Pose3();
+    check(b.initializeGraph({fix.stamp, gtsam::Pose3()}), "GNSS graph initialization");
+    fix.position.setZero();
+    check(b.addGnssFactor(fix, b.keyframes_.back()), "first healthy Fixed");
+    // Exact match to a motion keyframe must still respect the factor interval.
+    fix.stamp.fromSec(11.2);
+    check(b.createGraphNode({fix.stamp, gtsam::Pose3()}, "motion", nullptr), "motion node");
+    b.raw_odom_buffer_.push_back({fix.stamp, gtsam::Pose3()});
+    b.pending_factor_gnss_.push_back(fix);
+    b.processPendingGnss();
+    check(b.gnss_rate_limited_ == 1 && b.gnss_factor_count_ == 1, "reuse bypassed GNSS rate");
+    for (int i = 0; i < 14; ++i) {
+      fix.stamp = ros::Time(12 + i, 0);
+      check(b.createGraphNode({fix.stamp, gtsam::Pose3()}, "gnss", nullptr), "GNSS node");
+      fix.position.x() = i < 12 ? 14.0 : (i == 12 ? 2.0 : 0.0);
+      const bool added = b.addGnssFactor(fix, b.keyframes_.back());
+      if (i < 13)
+        check(!added && b.gnss_factor_count_ == 1 &&
+                  b.last_reject_reason_ == (i < 12 ? "GNSS_RESIDUAL_TOO_LARGE" : "GNSS_NIS_TOO_LARGE"),
+              "false Fixed crossed the residual or NIS gate");
+      else
+        check(added && b.gnss_factor_count_ == 2 &&
+                  b.smoother_->calculateEstimate<gtsam::Pose3>(b.keyframes_.back().key)
+                      .translation().norm() < 1e-8, "clean Fixed failed to recover");
+    }
+
+    // Straight, level motion in a 1 degree tilted raw frame. Correlated
+    // height errors start after an initial clear-sky segment.
+    auto peakPitch = [&](bool continuous) {
+      RtkFixedLagBackend graph;
+      graph.config_.enable = graph.config_.save_results = graph.config_.save_text_log = false;
+      graph.config_.min_gnss_sigma_z_m = 0.03;
+      if (continuous) graph.config_ = c;
+      const auto tilt = gtsam::Rot3::Ry(M_PI / 180);
+      double peak = 0;
+      for (int i = 0; i <= 225; ++i) {
+        const double t = 0.2 * i;
+        const gtsam::Point3 truth(1.5 * t, 0, 0);
+        fix.stamp.fromSec(1 + t);
+        const RtkFixedLagBackend::RawOdomSample sample{
+            fix.stamp, gtsam::Pose3(tilt, tilt.rotate(truth))};
+        check(i ? graph.createGraphNode(sample, "motion", nullptr) : graph.initializeGraph(sample),
+              "tilt test node insertion failed");
+        if (!continuous || i % 5 == 0) {
+          fix.position = truth;
+          if (t > 15) fix.position.z() += 0.35 * std::sin((t - 15) / 3.0);
+          check(graph.addGnssFactor(fix, graph.keyframes_.back()), "tilt test lost GNSS");
+          graph.refreshEstimateAndPublish();
+        }
+        const double pitch = graph.keyframes_.back().optimized_pose.rotation().pitch();
+        peak = std::max(peak, std::abs(pitch) * 180 / M_PI);
+      }
+      return peak;
+    };
+    const double loose = peakPitch(false), integrated = peakPitch(true);
+    std::cout << "GNSS tilt peak deg legacy=" << loose << " continuous=" << integrated << std::endl;
+    check(integrated < 2 && integrated < 0.7 * loose, "GNSS induced excessive tilt");
+  }
+
   static bool runGnssReacquisitionCheck() {
     RtkFixedLagBackend backend;
     backend.config_.enable = false;
@@ -548,6 +661,14 @@ struct RtkFixedLagBackendSelfTestAccess {
               !candidate(10.4, 6.0),
           "disabled reacquisition changed the old absolute gate");
     backend.config_.gnss_reacquisition_en = true;
+    backend.config_.livo_continuous_time_noise_en = true;
+    check(!candidate(10.0, 6.0) && !candidate(10.2, 6.0) && !candidate(10.4, 6.0),
+          "legacy recovery bypassed the continuous-time residual gate");
+    backend.config_.livo_continuous_time_noise_en = false;
+    backend.config_.gnss_multipath_sigma_xy_m = 0.25;
+    check(!candidate(10.0, 6.0) && !candidate(10.2, 6.0) && !candidate(10.4, 6.0),
+          "legacy recovery bypassed the multipath residual gate");
+    backend.config_.gnss_multipath_sigma_xy_m = 0.0;
     check(!candidate(4.0, 6.0), "reacquisition started without an outage");
     check(!candidate(10.0, 6.0) && !candidate(10.2, 6.1) &&
               candidate(10.4, 6.2),
@@ -1406,6 +1527,7 @@ int main() {
     testFilteredFixedDoesNotResetAlignment();
     testGnssQualityPolicy();
     testGnssWeightingAndRecoveryRamp();
+    fast_livo_backend::RtkFixedLagBackendSelfTestAccess::runGnssNoiseChecks();
     require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::
                 runGnssReacquisitionCheck(),
             "consistent Fixed reacquisition checks failed");
