@@ -540,6 +540,8 @@ public:
   bool has_last_visual_guard_pos = false;
   V3D last_visual_guard_pos = V3D::Zero();
   bool last_visual_update_accepted = false;
+  bool last_visual_innovation_rejected = false;
+  bool unsupportedVisualInnovation(const StatesGroup &prior) const;
 
   string timing_log_dir;
   string timing_log_file_path;

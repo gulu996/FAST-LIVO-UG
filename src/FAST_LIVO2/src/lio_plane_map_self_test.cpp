@@ -82,6 +82,25 @@ int main()
   for(int i=0;i<6;++i)points[i].point_w=V(i%3,i/3,.7);
   node.init_plane(points,node.plane_ptr_);
   assert(node.plane_ptr_->is_plane_ && node.plane_ptr_->plane_var_.allFinite());
+  // The best plane can lie across an edge, with or without a home root.
+  VoxelMapManager map;
+  map.config_setting_ = VoxelMapConfig{};
+  map.config_setting_.max_voxel_size_ = 1.;
+  map.config_setting_.sigma_num_ = 3.;
+  std::vector<pointWithVar> query(1);
+  query[0].point_w = V(.99, .99, .7);
+  query[0].var = M3D::Identity() * .001;
+  std::vector<PointToPlane> matches;
+  for (int i : {1, 0})
+  {
+    auto *root = new VoxelOctoTree(0,0,5,50,.005);
+    map.voxel_map_[VOXEL_LOCATION(i,i,0)] = root;
+    *root->plane_ptr_ = *node.plane_ptr_;
+    if (i == 0) root->plane_ptr_->d_ += .02;
+    map.BuildResidualListOMP(query, matches);
+    assert(matches.size() == 1 && matches[0].voxel_x_ == 1 &&
+           matches[0].voxel_y_ == 1 && matches[0].voxel_z_ == 0);
+  }
   for(int i=0;i<10000;++i)assert(planeTangentialDistanceSquared(V(0,0,.000001*i),V(0,0,1))==0);
   assert(!std::isfinite(planeTangentialDistanceSquared(V::Zero(),V::Zero())));
   VOXEL_LOCATION key;

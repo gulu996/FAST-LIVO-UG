@@ -1,0 +1,68 @@
+<launch>
+  <!-- Acquisition only: LIO + UWB3, no camera, GNSS or range optimization.
+       Use a fresh absolute run_dir and an isolated ROS master. Configure the
+       sensor NIC as 192.168.1.50/24 beforehand; this launch changes no network.
+       Inherited camera/extrinsic calibration is untouched. Legacy UWB geometry
+       is NOT current calibration: anchors are cleared and the optimizer is off. -->
+  <arg name="run_dir"/>
+  <arg name="duration_s" default="180"/>
+  <arg name="uwb_port" default="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"/>
+  <param name="use_sim_time" value="false"/>
+  <param name="/fast_livo/run_log_directory" value="__PENDING__"/>
+  <rosparam command="load" file="$(find fast_livo)/config/mid360.yaml"/>
+  <rosparam command="load" file="$(find fast_livo)/config/rtk_fixed_lag_backend_mid360.yaml"/>
+  <param name="common/img_en" value="0"/>
+  <param name="common/lidar_en" value="1"/>
+  <param name="imu/imu_en" value="true"/>
+  <param name="gnss_fusion/enable" value="false"/>
+  <param name="rtk_backend/enable" value="false"/>
+  <param name="rtk_backend/uwb_factor_backend_en" value="false"/>
+  <param name="rtk_backend/uwb_diagnostics_en" value="true"/>
+  <param name="rtk_backend/output_directory" value="$(arg run_dir)/backend"/>
+  <param name="rtk_backend/status_topic" value="/uwb/backend_diagnostics"/>
+  <param name="uwb/input_mode" value="external_topic"/>
+  <param name="uwb/external_topic" value="/uwb/ranges"/>
+  <param name="uwb/time_offset_s" value="0.0"/>
+  <param name="uwb/anchor_frame_align_en" value="false"/>
+  <rosparam param="uwb/anchors">[]</rosparam>
+  <param name="pcd_save/pcd_save_en" value="false"/>
+  <param name="pcd_save/global_map_pub" value="false"/>
+  <param name="pcd_save/save_log_en" value="true"/>
+  <param name="udp_report/en" value="false"/>
+
+  <param name="xfer_format" value="1"/>
+  <param name="multi_topic" value="0"/>
+  <param name="data_src" value="0"/>
+  <param name="publish_freq" type="double" value="10.0"/>
+  <param name="output_data_type" value="0"/>
+  <param name="user_config_path" value="$(find sensor_recording_bringup)/config/local_uwb3/MID360.json"/>
+  <param name="frame_id" value="livox_frame"/>
+  <param name="enable_lidar_bag" value="false"/>
+  <param name="enable_imu_bag" value="false"/>
+  <node pkg="livox_ros_driver2" type="livox_ros_driver2_node" name="livox_lidar_publisher2" output="screen" required="true">
+    <param name="timeshare_path" value="$(arg run_dir)/timeshare"/>
+    <param name="imu_timeshare_path" value="$(arg run_dir)/timeshare_imu"/>
+    <param name="imu_anchor_enable" value="true"/>
+  </node>
+  <!-- This frontend's UwbManager is the only /uwb/backend_ranges publisher. -->
+  <node pkg="fast_livo" type="fastlivo_mapping" name="laserMapping" output="screen" required="true">
+    <param name="save_path" value="$(arg run_dir)/frontend"/>
+    <param name="use_gnss_fusion_enable" value="true"/>
+    <rosparam command="load" file="$(find fast_livo)/config/camera_pinhole_mid360.yaml"/>
+  </node>
+  <node pkg="fast_livo" type="rtk_fixed_lag_backend_node" name="backend_diagnostics" output="screen" required="true">
+    <param name="use_gnss_fusion_enable" value="true"/>
+  </node>
+  <include file="$(find uwb_serial_driver)/launch/uwb3_validation.launch">
+    <arg name="run_dir" value="$(arg run_dir)"/>
+    <arg name="duration_s" value="$(arg duration_s)"/>
+    <arg name="port" value="$(arg uwb_port)"/>
+    <arg name="imu_timeshare_path" value="$(arg run_dir)/timeshare_imu"/>
+    <arg name="start_transport" value="false"/>
+    <arg name="start_backend_diagnostics" value="false"/>
+  </include>
+  <!-- Keep header measurement times AND bag reception times. UWB raw journal,
+       clock snapshots and serialized messages are saved by the included launch. -->
+  <node pkg="rosbag" type="record" name="capture" output="screen" required="true"
+        args="-O &quot;$(arg run_dir)/sensors.bag&quot; --buffsize=256 /livox/lidar /livox/imu /uwb/raw /uwb/ranges /uwb/backend_ranges /backend/livo_odom_raw /uwb/backend_diagnostics /livox_lidar_publisher2/timestamp_diagnostics /rosout"/>
+</launch>

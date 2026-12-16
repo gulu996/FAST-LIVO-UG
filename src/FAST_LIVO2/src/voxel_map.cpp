@@ -160,7 +160,7 @@ void loadVoxelConfig(ros::NodeHandle &nh, VoxelMapConfig &voxel_config)
       std::vector<double>{0.02, 0.05, 0.08, 0.10, 0.15, 0.20});
 
   nh.param<std::string>("lio_direction_guard/mode",
-                        voxel_config.direction_guard_mode, "diagnostic");
+                        voxel_config.direction_guard_mode, "auto");
   nh.param<double>("lio_direction_guard/min_predicted_speed_mps",
                    voxel_config.direction_guard_min_predicted_speed_mps, 0.30);
   nh.param<double>("lio_direction_guard/min_velocity_weak_direction_cos",
@@ -174,7 +174,7 @@ void loadVoxelConfig(ros::NodeHandle &nh, VoxelMapConfig &voxel_config)
   nh.param<int>("lio_direction_guard/exit_consecutive_frames",
                 voxel_config.direction_guard_exit_consecutive_frames, 5);
 
-  nh.param<std::string>("lio_map_guard/mode", voxel_config.map_guard_mode, "off");
+  nh.param<std::string>("lio_map_guard/mode", voxel_config.map_guard_mode, "auto");
   nh.param<bool>("lio_map_guard/freeze_on_degeneracy",
                  voxel_config.map_guard_freeze_on_degeneracy, true);
   nh.param<bool>("lio_map_guard/freeze_on_direction_reject",
@@ -226,9 +226,10 @@ void loadVoxelConfig(ros::NodeHandle &nh, VoxelMapConfig &voxel_config)
   voxel_config.map_guard_maximum_freeze_frames =
       std::max(0, voxel_config.map_guard_maximum_freeze_frames);
 
-  auto sanitize_mode = [](std::string &mode, const char *parameter, const char *fallback) {
+  auto sanitize_mode = [&voxel_config](std::string &mode, const char *parameter, const char *fallback) {
     std::transform(mode.begin(), mode.end(), mode.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (mode == "auto") mode = voxel_config.state_intervention_enable ? "enforce" : "off";
     if (mode != "off" && mode != "diagnostic" && mode != "enforce")
     {
       ROS_WARN("Invalid %s='%s'; using '%s'.", parameter, mode.c_str(), fallback);
@@ -238,20 +239,16 @@ void loadVoxelConfig(ros::NodeHandle &nh, VoxelMapConfig &voxel_config)
   sanitize_mode(voxel_config.direction_guard_mode, "lio_direction_guard/mode", "diagnostic");
   sanitize_mode(voxel_config.map_guard_mode, "lio_map_guard/mode", "off");
 
-  if (voxel_config.state_intervention_enable)
+  if (voxel_config.direction_guard_mode == "enforce" && !voxel_config.state_intervention_enable)
   {
-    ROS_WARN("LIO degeneracy state intervention is experimental and unavailable in the stable baseline; using diagnostic-only ESIKF updates.");
-    voxel_config.state_intervention_enable = false;
-  }
-  if (voxel_config.direction_guard_mode == "enforce")
-  {
-    ROS_WARN("LIO direction guard enforce mode has not passed real stop, turn-around, or return validation; falling back to diagnostic mode.");
+    ROS_WARN("LIO state intervention disabled, direction guard limited to diagnostics");
     voxel_config.direction_guard_mode = "diagnostic";
   }
+  if (voxel_config.direction_guard_mode != "off" || voxel_config.map_guard_mode != "off")
+    voxel_config.observability_diagnostics_enable = true;
 
   ROS_INFO("LIO degeneracy observability: %s",
            voxel_config.observability_diagnostics_enable ? "enabled" : "disabled");
-  ROS_INFO("LIO degeneracy state intervention: disabled");
   ROS_INFO("[LIO_DEGEN_CONFIG] diagnostics=%d intervention=%d conditional=%d rot_reg=%.3e min_features=%d min_eigen=%.6g max_condition=%.3f min_ratio=%.6g enter=%d exit=%d",
            static_cast<int>(voxel_config.observability_diagnostics_enable),
            static_cast<int>(voxel_config.state_intervention_enable),
@@ -269,7 +266,7 @@ void loadVoxelConfig(ros::NodeHandle &nh, VoxelMapConfig &voxel_config)
     if (i != 0) shadow_thresholds << ',';
     shadow_thresholds << voxel_config.directional_shadow_relative_thresholds[i];
   }
-  ROS_INFO("[LIO_SHADOW_CONFIG] enabled=%d relative_thresholds=[%s] real_state_intervention=0",
+  ROS_INFO("[LIO_SHADOW_CONFIG] enabled=%d relative_thresholds=[%s]",
            static_cast<int>(voxel_config.directional_shadow_enable),
            shadow_thresholds.str().c_str());
   ROS_INFO("[LIO_GUARD_CONFIG] direction_mode=%s speed=%.3f weak_cos=%.3f opposite_position=%.3f opposite_velocity=%.3f enter=%d exit=%d map_mode=%s severe_ratio=%.6g recovery=%d max_freeze=%d",
@@ -886,6 +883,10 @@ void VoxelMapManager::StateEstimationInternal(
   state_ = initial_guess ? *initial_guess : committed_state;
   state_.cov = committed_state.cov;
   last_lio_diagnostics_.predicted_state = state_propagat;
+  last_lio_diagnostics_.predicted_speed_mps =
+      state_propagat.vel_end.allFinite()
+          ? state_propagat.vel_end.norm()
+          : std::numeric_limits<double>::quiet_NaN();
   last_lio_diagnostics_.covariance_trace_before = committed_state.cov.trace();
   last_lio_diagnostics_.input_feature_count =
       feats_undistort_ ? static_cast<int>(feats_undistort_->size()) : 0;
@@ -968,6 +969,8 @@ void VoxelMapManager::StateEstimationInternal(
   double cost_before = std::numeric_limits<double>::quiet_NaN();
   bool frame_observability_initialized = false;
   fast_livo::LioObservabilityMetrics frame_observability;
+  M3D weak_horizontal = M3D::Zero();
+  fast_livo::LioStateMatrix retained_axes = fast_livo::LioStateMatrix::Zero();
   bool motion_inputs_ready = false;
   MD(DIM_STATE, DIM_STATE) motion_prior_covariance =
       MD(DIM_STATE, DIM_STATE)::Zero();
@@ -1043,7 +1046,6 @@ void VoxelMapManager::StateEstimationInternal(
       if (config_setting_.observability_diagnostics_enable && !frame_observability_initialized)
       {
         updateLidarDegeneracyHysteresis(true);
-        updateDirectionGuardHysteresis(false);
         last_lio_diagnostics_.raw_is_degenerate = true;
         last_lio_diagnostics_.is_degenerate = lidar_degenerated_;
         last_lio_diagnostics_.is_severely_degenerate = lidar_degenerated_;
@@ -1159,8 +1161,7 @@ void VoxelMapManager::StateEstimationInternal(
       break;
     }
 
-    // Stable baseline: this is the original FAST-LIVO2 ESIKF normal-equation
-    // path. Observability diagnostics below only inspect its const inputs.
+    // Always evaluate geometry and motion against the unmodified ESIKF proposal.
     H_T_H.block<6, 6>(0, 0) = raw_pose_information;
     MD(DIM_STATE, DIM_STATE) K_1 =
         (H_T_H.block<DIM_STATE, DIM_STATE>(0, 0) +
@@ -1183,9 +1184,9 @@ void VoxelMapManager::StateEstimationInternal(
       ROS_ERROR_THROTTLE(1.0, "[LIO_NUMERIC] Non-finite original ESIKF increment; skipping this scan update.");
       break;
     }
-    const VD(DIM_STATE) iteration_innovation =
+    VD(DIM_STATE) iteration_innovation =
         K_1.block<DIM_STATE, 6>(0, 0) * raw_pose_rhs;
-    const VD(DIM_STATE) iteration_relinearization =
+    VD(DIM_STATE) iteration_relinearization =
         vec - G.block<DIM_STATE, 6>(0, 0) * vec.head<6>();
     double iteration_nis_per_dof = std::numeric_limits<double>::quiet_NaN();
     const double iteration_explained_energy =
@@ -1217,47 +1218,58 @@ void VoxelMapManager::StateEstimationInternal(
 
       last_lio_diagnostics_.raw_is_degenerate = raw_degenerate;
       last_lio_diagnostics_.is_degenerate = lidar_degenerated_;
-      last_lio_diagnostics_.is_severely_degenerate =
-          last_lio_diagnostics_.is_degenerate &&
-          (!frame_observability.valid ||
-           effct_feat_num_ < config_setting_.degeneracy_min_effective_features ||
-           frame_observability.translation_eigenvalue_ratio <
-               config_setting_.map_guard_severe_translation_eigenvalue_ratio);
-
-      bool direction_conflict = false;
-      if (config_setting_.direction_guard_mode != "off" && frame_observability.valid)
+      const auto &cfg = config_setting_;
+      if (raw_degenerate && (cfg.direction_guard_mode != "off" || cfg.map_guard_mode != "off"))
       {
-        const double predicted_speed = state_propagat.vel_end.norm();
-        last_lio_diagnostics_.predicted_speed_mps = predicted_speed;
-        if (predicted_speed >= config_setting_.direction_guard_min_predicted_speed_mps)
-        {
-          const V3D velocity_direction = state_propagat.vel_end / predicted_speed;
-          const double velocity_weak_cos =
-              std::fabs(velocity_direction.dot(frame_observability.weak_translation_direction_world));
-          const V3D raw_candidate_position = state_.pos_end + solution.block<3, 1>(3, 0);
-          const V3D raw_position_correction = raw_candidate_position - state_propagat.pos_end;
-          const V3D raw_candidate_velocity = state_.vel_end + solution.block<3, 1>(7, 0);
-          const V3D raw_velocity_correction = raw_candidate_velocity - state_propagat.vel_end;
-          last_lio_diagnostics_.velocity_weak_direction_cos = velocity_weak_cos;
-          last_lio_diagnostics_.raw_position_correction = raw_position_correction;
-          last_lio_diagnostics_.raw_velocity_correction = raw_velocity_correction;
-          const double correction_along_velocity = raw_position_correction.dot(velocity_direction);
-          const double velocity_correction_along_velocity =
-              raw_velocity_correction.dot(velocity_direction);
-          direction_conflict = lidar_degenerated_ &&
-              velocity_weak_cos >= config_setting_.direction_guard_min_velocity_weak_direction_cos &&
-              (correction_along_velocity < -config_setting_.direction_guard_max_opposite_correction_m ||
-               velocity_correction_along_velocity <
-                   -config_setting_.direction_guard_max_opposite_velocity_correction_mps);
-        }
+        const double ratio = std::max(cfg.degeneracy_ratio_thresh,
+                                      1.0 / cfg.degeneracy_max_translation_condition_number);
+        weak_horizontal = fast_livo::lioWeakHorizontalProjector(
+            frame_observability, state_propagat.gravity, ratio, cfg.degeneracy_min_translation_eigenvalue);
+        // A single poorly observed corridor axis alone must not starve the map.
+        const M3D severe = fast_livo::lioWeakHorizontalProjector(
+            frame_observability, state_propagat.gravity,
+            std::min(ratio, cfg.map_guard_severe_translation_eigenvalue_ratio));
+        last_lio_diagnostics_.is_severely_degenerate =
+            !frame_observability.valid || effct_feat_num_ < cfg.degeneracy_min_effective_features ||
+            severe.trace() > 1.5;
       }
-      updateDirectionGuardHysteresis(direction_conflict);
-      last_lio_diagnostics_.direction_conflict = direction_conflict;
-      last_lio_diagnostics_.direction_conflict_consecutive_frames =
-          direction_conflict_frame_count_;
-      // Enforce mode intentionally falls back to diagnostic in loadVoxelConfig().
-      last_lio_diagnostics_.direction_guard_triggered = false;
-      last_lio_diagnostics_.state_intervention_applied = false;
+    }
+
+    // Check each relinearization against the scan prior. Count at most one
+    // conflict per committed scan, even if several ICP iterations disagree.
+    auto &diag = last_lio_diagnostics_;
+    const auto &cfg = config_setting_;
+    if (cfg.direction_guard_mode != "off" && weak_horizontal.trace() > 0.5 &&
+        !diag.state_intervention_applied)
+    {
+      const V3D dp = solution.segment<3>(3) - vec.segment<3>(3);
+      const V3D dv = solution.segment<3>(7) - vec.segment<3>(7);
+      const V3D weak_velocity = weak_horizontal * state_propagat.vel_end;
+      const double speed = std::isfinite(diag.predicted_speed_mps) ? diag.predicted_speed_mps : 0.0;
+      diag.velocity_weak_direction_cos = weak_velocity.norm() / std::max(1e-12, speed);
+      const bool aligned = diag.predicted_speed_mps >= cfg.direction_guard_min_predicted_speed_mps &&
+          diag.velocity_weak_direction_cos >= cfg.direction_guard_min_velocity_weak_direction_cos;
+      const V3D along = weak_velocity.normalized();
+      const bool opposite = aligned &&
+          (dp.dot(along) < -cfg.direction_guard_max_opposite_correction_m ||
+           dv.dot(along) < -cfg.direction_guard_max_opposite_velocity_correction_mps);
+      const bool outlier = fast_livo::lioWeakMotionOutlier(
+          weak_horizontal * dp, state_.cov.block<3, 3>(3, 3), cfg.direction_guard_max_opposite_correction_m) ||
+          fast_livo::lioWeakMotionOutlier(
+          weak_horizontal * dv, state_.cov.block<3, 3>(7, 7), cfg.direction_guard_max_opposite_velocity_correction_mps);
+      if (!diag.direction_conflict || outlier)
+      {
+        diag.raw_position_correction = dp;
+        diag.raw_velocity_correction = dv;
+      }
+      diag.direction_conflict |= opposite || outlier;
+      diag.direction_guard_triggered |= outlier || (opposite &&
+          (direction_guard_active_ || direction_conflict_frame_count_ + 1 >= cfg.direction_guard_enter_consecutive_frames));
+      if (diag.direction_guard_triggered && cfg.direction_guard_mode == "enforce")
+      {
+        retained_axes = fast_livo::lioRetainedPriorAxes(weak_horizontal);
+        diag.state_intervention_applied = true;
+      }
     }
     int minRow, minCol;
     const StatesGroup iteration_state_before = state_;
@@ -1266,6 +1278,15 @@ void VoxelMapManager::StateEstimationInternal(
     {
       diagnostic_raw_pose_velocity.head<6>() = solution.head<6>();
       diagnostic_raw_pose_velocity.tail<3>() = solution.segment<3>(7);
+    }
+
+    if (diag.state_intervention_applied)
+    {
+      // Remove only the measurement correction, including its velocity transfer.
+      // Keep vec so a later ICP iteration can undo an earlier weak-axis step.
+      iteration_innovation -= (retained_axes * iteration_innovation).eval();
+      iteration_relinearization -= (retained_axes * (iteration_relinearization - vec)).eval();
+      solution = iteration_innovation + iteration_relinearization;
     }
 
     auto rot_add = solution.block<3, 1>(0, 0);
@@ -1509,6 +1530,9 @@ void VoxelMapManager::StateEstimationInternal(
       motion_posterior_covariance =
           (I_STATE.block<DIM_STATE, DIM_STATE>(0, 0) -
            G.block<DIM_STATE, DIM_STATE>(0, 0)) * motion_prior_covariance;
+      if (diag.state_intervention_applied)
+        motion_posterior_covariance = fast_livo::lioGuardedPosterior(
+            motion_prior_covariance, motion_posterior_covariance, retained_axes);
       motion_normal_rhs_gain = K_1.block<DIM_STATE, 6>(0, 0);
       motion_update_operator = G.block<DIM_STATE, 6>(0, 0);
       motion_pose_information = raw_pose_information;
@@ -1693,7 +1717,8 @@ void VoxelMapManager::StateEstimationInternal(
             motion_posterior_covariance, motion_normal_rhs_gain,
             motion_update_operator, motion_pose_information, motion_pose_rhs,
             motion_iteration_prior_offset, motion_residual_weighted_energy,
-            motion_residual_degrees_of_freedom, motion_final_step_scale);
+            motion_residual_degrees_of_freedom, motion_final_step_scale,
+            last_lio_diagnostics_.state_intervention_applied ? &retained_axes : nullptr);
   }
   fast_livo::LioMotionConsistencyMetrics &motion =
       last_lio_diagnostics_.motion_consistency;
@@ -1753,6 +1778,7 @@ void VoxelMapManager::StateEstimationInternal(
 
   if (validation.commit)
   {
+    updateDirectionGuardHysteresis(last_lio_diagnostics_.direction_conflict);
     position_last_ = state_.pos_end;
     const V3D euler_cur = state_.rot_end.eulerAngles(2, 1, 0);
     geoQuat_ = tf::createQuaternionMsgFromRollPitchYaw(
@@ -1760,6 +1786,7 @@ void VoxelMapManager::StateEstimationInternal(
   }
   else
   {
+    last_lio_diagnostics_.state_intervention_applied = false;
     lidar_degenerated_ = committed_lidar_degenerated;
     lidar_constraint_ratio_ = committed_lidar_constraint_ratio;
     degeneracy_bad_frame_count_ = committed_degeneracy_bad_frames;
@@ -1782,6 +1809,7 @@ void VoxelMapManager::StateEstimationInternal(
   if (validation.commit && !config_setting_.observability_diagnostics_enable)
     updateLidarDegeneracyStatus();
   last_lio_diagnostics_.is_degenerate = lidar_degenerated_;
+  last_lio_diagnostics_.direction_conflict_consecutive_frames = direction_conflict_frame_count_;
   last_lio_diagnostics_.updated_state = state_;
   if (iteration_log)
     *iteration_log << "[LIO_ITER_END] frame_id=" << current_frame_id_
@@ -2722,50 +2750,51 @@ void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list, s
     VOXEL_LOCATION position;
     if (!storedLidarVoxelLocation(pv.point_w, voxel_size, position))
       continue;
+    // Compare the eight nearest voxel centres, including face/edge neighbours.
+    // A missing or already-matched home root must not hide a better supported
+    // plane across a cell boundary. Existing plane/radius/sigma gates remain.
+    // ponytail: fixed eight-root stencil bounds query cost; it is not a global
+    // nearest-plane search and does not change map insertion or retention.
+    const int64_t home[3] = {position.x, position.y, position.z};
+    int offset[3];
+    for (int axis = 0; axis < 3; ++axis)
+      offset[axis] = pv.point_w[axis] / voxel_size -
+                         static_cast<double>(home[axis]) < 0.5 ? -1 : 1;
+    PointToPlane single_ptpl;
+    bool is_sucess = false;
+    double prob = 0;
     VOXEL_LOCATION matched_position = position;
-    VoxelOctoTree *current_octo = find_voxel_tree(position);
-    if (current_octo != nullptr)
+    for (int mask = 0; mask < 8; ++mask)
     {
-      PointToPlane single_ptpl;
-      bool is_sucess = false;
-      double prob = 0;
-      build_single_residual(pv, current_octo, 0, is_sucess, prob, single_ptpl);
-      if (!is_sucess)
+      int64_t key[3] = {home[0], home[1], home[2]};
+      bool representable = true;
+      for (int axis = 0; axis < 3; ++axis)
       {
-        // The octree center and quarter length are metres. Compare them with
-        // the world point in metres, not with the dimensionless voxel index.
-        VOXEL_LOCATION near_position = position;
-        if (pv.point_w[0] > (current_octo->voxel_center_[0] + current_octo->quater_length_)) { near_position.x = near_position.x + 1; }
-        else if (pv.point_w[0] < (current_octo->voxel_center_[0] - current_octo->quater_length_)) { near_position.x = near_position.x - 1; }
-        if (pv.point_w[1] > (current_octo->voxel_center_[1] + current_octo->quater_length_)) { near_position.y = near_position.y + 1; }
-        else if (pv.point_w[1] < (current_octo->voxel_center_[1] - current_octo->quater_length_)) { near_position.y = near_position.y - 1; }
-        if (pv.point_w[2] > (current_octo->voxel_center_[2] + current_octo->quater_length_)) { near_position.z = near_position.z + 1; }
-        else if (pv.point_w[2] < (current_octo->voxel_center_[2] - current_octo->quater_length_)) { near_position.z = near_position.z - 1; }
-        VoxelOctoTree *near_octo = find_voxel_tree(near_position);
-        if (near_octo != nullptr)
-        {
-          build_single_residual(pv, near_octo, 0, is_sucess, prob, single_ptpl);
-          if (is_sucess) matched_position = near_position;
-        }
+        if (!(mask & (1 << axis))) continue;
+        if ((offset[axis] > 0 && key[axis] == std::numeric_limits<int64_t>::max()) ||
+            (offset[axis] < 0 && key[axis] == std::numeric_limits<int64_t>::min()))
+        { representable = false; break; }
+        key[axis] += offset[axis];
       }
-      if (is_sucess)
-      {
-        mylock.lock();
-        single_ptpl.voxel_x_ = matched_position.x;
-        single_ptpl.voxel_y_ = matched_position.y;
-        single_ptpl.voxel_z_ = matched_position.z;
-        useful_ptpl[i] = true;
-        all_ptpl_list[i] = single_ptpl;
-        mylock.unlock();
-      }
-      else
-      {
-        mylock.lock();
-        useful_ptpl[i] = false;
-        mylock.unlock();
-      }
+      if (!representable) continue;
+      const VOXEL_LOCATION candidate_key(key[0], key[1], key[2]);
+      VoxelOctoTree *node = find_voxel_tree(candidate_key);
+      if (!node) continue;
+      const double previous_probability = prob;
+      build_single_residual(pv, node, 0, is_sucess, prob, single_ptpl);
+      if (prob > previous_probability) matched_position = candidate_key;
+    }
+    if (is_sucess)
+    {
+      std::lock_guard<std::mutex> lock(mylock);
+      single_ptpl.voxel_x_ = matched_position.x;
+      single_ptpl.voxel_y_ = matched_position.y;
+      single_ptpl.voxel_z_ = matched_position.z;
+      useful_ptpl[i] = true;
+      all_ptpl_list[i] = single_ptpl;
     }
   }
+
   for (size_t i = 0; i < useful_ptpl.size(); i++)
   {
     if (useful_ptpl[i]) { ptpl_list.push_back(all_ptpl_list[i]); }
@@ -3205,9 +3234,9 @@ void VoxelMapManager::updateDirectionGuardHysteresis(bool conflict)
       direction_guard_active_ = false;
   }
   if (!was_active && direction_guard_active_)
-    ROS_WARN("[LIO_DIRECTION] conflict started (diagnostic only; state unchanged)");
+    ROS_WARN("[LIO_DIRECTION] conflict started");
   else if (was_active && !direction_guard_active_)
-    ROS_INFO("[LIO_DIRECTION] conflict cleared (diagnostic only; state unchanged)");
+    ROS_INFO("[LIO_DIRECTION] conflict cleared");
 }
 
 bool VoxelMapManager::isLidarDegenerated() const

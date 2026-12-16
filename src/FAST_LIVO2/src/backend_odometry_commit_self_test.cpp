@@ -33,6 +33,8 @@ struct RtkFixedLagBackendSelfTestAccess {
   check(b.raw_odom_published_==published&&b.optimization_count_==optimizations&&
         b.raw_odom_duplicate_==1&&b.raw_odom_non_monotonic_==1,"duplicate/out-of-order raw odometry changed graph");
   auto u=boost::make_shared<uwb_serial_driver::UwbRangeArray>();u->header.stamp=m.header.stamp;u->round_sequence=42;
+  u->timestamp_source=u->REPLAY_PRESERVED;
+  u->timestamp_uncertainty_ns=1000000;
   uwb_serial_driver::UwbRange r;r.anchor_id=0;r.raw_range_m=(key.optimized_pose.translation()-b.config_.uwb_anchors[0].position).norm();r.valid=true;r.source_format="EXPLICIT_SYNTHETIC_NATIVE_FIXTURE";u->ranges.push_back(r);
   b.uwbRangeCallback(u);check(b.uwb_factor_count_==1,"UWB real callback/factor failed");
   b.uwbRangeCallback(u);check(b.uwb_factor_count_==1,"duplicate UWB entered graph");
@@ -44,6 +46,103 @@ struct RtkFixedLagBackendSelfTestAccess {
 };
 }
 static void state(std::ostream&f,const StatesGroup&s){f<<'[';bool first=true;auto put=[&](double x){if(!first)f<<',';first=false;f<<x;};for(int r=0;r<3;++r)for(int c=0;c<3;++c)put(s.rot_end(r,c));for(const auto*v:{&s.pos_end,&s.vel_end,&s.bias_g,&s.bias_a,&s.gravity})for(int j=0;j<3;++j)put((*v)(j));put(s.inv_expo_time);for(int r=0;r<DIM_STATE;++r)for(int c=0;c<DIM_STATE;++c)put(s.cov(r,c));f<<']';}
+// Exercise the actual scheduler at representable epoch-time boundaries, not a
+// second implementation of its event-selection rule.
+static void checkTimeOrder(ros::NodeHandle& nh) {
+ for (int scenario=0;scenario<5;++scenario) {
+  LIVMapper m(nh);
+  LidarMeasureGroup init; init.lio_vio_flg=LIO; MeasureGroup boot;
+  const double epoch=1590192807.;boot.lio_time=epoch+.325;
+  for(int i=0;i<=65;++i)boot.imu.push_back(sample(epoch+i*.005));
+  init.measures.push_back(boot);m.p_imu->Process2(init,m._state,m.feats_undistort);
+  check(!m.p_imu->imu_need_init,"time fixture initialization");
+  const double start=m.p_imu->coverageStateTime(),end=start+.1;
+  auto& g=m.LidarMeasures;g.lidar_frame_beg_time=start;g.lidar_frame_end_time=end;g.last_lio_update_time=start;
+  m.slam_mode_=LIVO;m.imu_en=1;m.exposure_time_init=0.;m.lidar_pushed=true;
+  m.deterministic_sync_wait_for_image_lookahead_en_=false;
+  m.next_livo_scan_id_=1;m.livo_scan_lifecycle_.begin(1,start,end,2,true,start);
+  PointCloudXYZI::Ptr cloud(new PointCloudXYZI());cloud->resize(2);g.lidar=cloud;
+  m.lid_raw_data_buffer.push_back(cloud);m.lid_header_time_buffer.push_back(start);
+  double image=std::nextafter(end,-INFINITY);
+  if(scenario==1)image=end;
+  if(scenario==2)image=std::nextafter(end,INFINITY);
+  if(scenario==3)image=std::nextafter(start,-INFINITY);
+  m.img_time_buffer.push_back(image);m.img_buffer.push_back(cv::Mat(2,2,CV_8UC1));
+  if(scenario==3){m.img_time_buffer.push_back(start+.05);m.img_buffer.push_back(cv::Mat(2,2,CV_8UC1));}
+  m.last_timestamp_img=end+.2;
+  if(scenario!=4)m.imu_buffer.push_back(sample(end+.005));
+  m.last_timestamp_imu=end+.005;
+  const auto before=m._state;const double carry=m.p_imu->coverageCarryTime();
+  const bool ready=m.sync_packages(g);
+  check(m.p_imu->coverageStateTime()==start&&m.p_imu->coverageCarryTime()==carry&&
+        (before.cov.array()==m._state.cov.array()).all(),"scheduler changed persistent IMU/state");
+  if(scenario==4){check(!ready&&m.img_time_buffer.size()==1&&m.lid_raw_data_buffer.size()==1,"missing coverage consumed event");continue;}
+  check(ready,"ordered event not ready");
+  if(scenario==0)check(g.lio_vio_flg==VIO&&g.measures.back().vio_time==image,"sub-microsecond image must precede scan end");
+  if(scenario==1||scenario==2)check(g.lio_vio_flg==LIO&&g.measures.back().lio_time==end&&m.img_time_buffer.size()==1,"equal/later image must follow LIO");
+  if(scenario==3)check(g.lio_vio_flg==VIO&&g.measures.back().vio_time==start+.05&&m.img_time_buffer.empty(),"late image must be accounted and dropped without backward query");
+ }
+ std::cout<<"MAPPER_TIME_ORDER_SELF_TEST_PASS\n";
+}
+
+static void checkLioHold(ros::NodeHandle &nh)
+{
+  LIVMapper m(nh);
+  image_transport::ImageTransport it(nh);
+  m.initializeSubscribersAndPublishers(nh, it);
+  check(m.reject_hold_frames_ == 5 && m.imu_en, "default IMU hold configuration");
+  m.slam_mode_ = LIVO;
+  m.lidar_map_inited = true; // Empty map forces real zero-correspondence rejects.
+  m.gravity_align_en = false;
+  auto &g = m.LidarMeasures;
+  g.lio_vio_flg = LIO;
+  g.measures.emplace_back();
+  auto &scan = g.measures.back();
+  scan.lio_time = g.last_lio_update_time = 10.;
+  for (int i = 0; i <= 65; ++i) scan.imu.push_back(sample(9.675 + i * .005));
+  m.p_imu->Process2(g, m._state, m.feats_undistort);
+  m._state.vel_end.x() = 1.;
+  m._state.bias_a.x() = -.2;
+  PointType point;
+  point.x = 2; point.y = 1; point.z = 1; point.curvature = 0;
+  g.lidar->push_back(point);
+  point.x = 3; point.curvature = 100;
+  g.lidar->push_back(point);
+  g.pcl_proc_cur = g.lidar;
+  for (int i = 1; i <= 12; ++i)
+  {
+    const V3D previous = m._state.pos_end;
+    g.lidar_frame_beg_time = g.last_lio_update_time;
+    scan.imu = {sample(10. + i * .1)};
+    scan.lio_time = g.lidar_frame_end_time = scan.imu.back()->header.stamp.toSec();
+    m.p_imu->beginLidarScan(g.lidar_frame_beg_time, m._state);
+    m.processImu();
+    const auto prediction = m._state;
+    check(prediction.pos_end.x() > previous.x(), "fixture needs blind translation");
+    m.stateEstimationAndMapping();
+    const auto &d = m.voxelmap_manager->getLastLioDiagnostics();
+    check(!d.commit && !d.map_inserted && d.convergence_status == "rejected_invalid",
+          "guard changed LIO validation or insertion");
+    check(m.raw_backend_odom_published_ == std::min(i, 4), "held scan leaked to backend");
+    check(m.runtime_events_.consecutive_lio_rejects == i && m.lio_hold_active_ == (i >= 5),
+          "reject streak or hold boundary");
+    check(m.p_imu->coveragePredictionComplete(scan.lio_time) && !m.imu_working_.active() &&
+          m._state.cov == prediction.cov, "hold changed IMU time or covariance");
+    if (i < 5) check(m._state.pos_end == prediction.pos_end && m._state.vel_end == prediction.vel_end,
+                     "short rejection changed prediction");
+    else check(m._state.pos_end == previous && m._state.vel_end.isZero() &&
+               m.voxelmap_manager->state_.pos_end == previous, "blind motion accumulated");
+  }
+  m._state.vel_end.x() = 2.;
+  m.updateLioHealth(true);
+  check(!m.lio_hold_active_ && !m.runtime_events_.consecutive_lio_rejects &&
+        m.runtime_events_.lio_rejected == 12 && m._state.vel_end.x() == 2., "commit failed to release hold");
+  m.reject_hold_frames_ = 0;
+  for (int i = 0; i < 6; ++i) m.updateLioHealth(false);
+  check(!m.lio_hold_active_ && m._state.vel_end.x() == 2., "disabled hold changed state");
+  std::cout << "LIO_REJECT_HOLD_SELF_TEST_PASS\n";
+}
+
 int main(int argc,char**argv){ros::init(argc,argv,"fusion_ownership_fixture");try{
  check(argc>=2,"output directory required");std::string out=argv[1];ros::NodeHandle nh;
  // External topic must override a stale text-replay source without rebasing its stamp.
@@ -63,6 +162,8 @@ int main(int argc,char**argv){ros::init(argc,argv,"fusion_ownership_fixture");tr
   check(forwarded.size()==1&&forwarded[0].header.stamp.toSec()==x.header.stamp.toSec()&&forwarded[0].ranges[0].raw_range_m==3.,"external range lost, rebased or duplicated");
  }
  nh.setParam("rtk_backend/uwb_factor_backend_en",false);nh.deleteParam("uwb/input_mode");
+ checkTimeOrder(nh);
+ checkLioHold(nh);
  LIVMapper m(nh);image_transport::ImageTransport it(nh);m.initializeSubscribersAndPublishers(nh,it);
  auto backend=fast_livo_backend::RtkFixedLagBackendSelfTestAccess::make();std::vector<nav_msgs::Odometry> received;
  auto sub=nh.subscribe<nav_msgs::Odometry>(m.raw_backend_odom_topic_,10,[&](const nav_msgs::OdometryConstPtr&p){received.push_back(*p);fast_livo_backend::RtkFixedLagBackendSelfTestAccess::raw(*backend,p);});

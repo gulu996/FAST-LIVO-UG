@@ -17,7 +17,7 @@ bool configureRunLogDirectory(ros::NodeHandle &node) {
   GnssFusionPolicy fusion_policy;
   if (!loadGnssFusionPolicy(node, fusion_policy)) return false;
   enabled = enabled &&
-            ((!fusion_policy.managed || fusion_policy.enabled) || uwb_enabled);
+            (fusion_policy.componentEnabled(true) || uwb_enabled);
   params.param("save_results", save_results, save_results);
   params.param("save_text_log", save_text_log, save_text_log);
   params.param("output_directory", output_directory, output_directory);

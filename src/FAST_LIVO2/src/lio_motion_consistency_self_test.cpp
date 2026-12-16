@@ -91,6 +91,27 @@ int main()
         coupled_prior.inverse();
     coupled_posterior.topLeftCorner<6, 6>() += directional_information;
     coupled_posterior = coupled_posterior.inverse();
+    const Eigen::Matrix3d weak = Eigen::Vector3d::UnitX() * Eigen::Vector3d::UnitX().transpose();
+    const Eigen::Matrix3d uncertainty = 0.01 * Eigen::Matrix3d::Identity();
+    require(fast_livo::lioWeakMotionOutlier(weak * Eigen::Vector3d(-0.4, 0, 0), uncertainty, .03) &&
+            fast_livo::lioWeakMotionOutlier(weak * Eigen::Vector3d(0.4, 0, 0), uncertainty, .03) &&
+            !fast_livo::lioWeakMotionOutlier(weak * Eigen::Vector3d(0.2, 1, 1), uncertainty, .03) &&
+            !fast_livo::lioWeakMotionOutlier(Eigen::Vector3d(0.02, 0, 0), uncertainty * 1e-4, .03),
+            "weak correction significance or magnitude floor failed");
+    const auto removed = fast_livo::lioRetainedPriorAxes(weak);
+    const auto guarded = fast_livo::lioGuardedPosterior(coupled_prior, coupled_posterior, removed);
+    require(near(guarded(3, 3), coupled_prior(3, 3)) && near(guarded(7, 7), coupled_prior(7, 7)) &&
+            near(guarded(3, 7), coupled_prior(3, 7)) && near(guarded(4, 4), coupled_posterior(4, 4)) &&
+            near(guarded(5, 5), coupled_posterior(5, 5)) && fast_livo::symmetricMinimumEigenvalue(guarded) > 0,
+            "guarded marginal, cross covariance or positive definiteness lost");
+    const auto reduced = fast_livo::analyzeMotionConsistency(
+        delta, prior, fast_livo::lioGuardedPosterior(prior, posterior, removed),
+        normal_rhs_gain, update_operator, information, rhs, delta, 8.0, 6, 1.0, &removed);
+    require(near(reduced.innovation_component[3], 0) && near(reduced.relinearization_component[3], delta[3]) &&
+            near(reduced.innovation_component[5], metrics.innovation_component[5]) &&
+            near(reduced.linearized_nis, metrics.linearized_nis) && reduced.correction_covariance_rank == 5,
+            "guard must retain prior through relinearization and preserve raw NIS");
+
     const Eigen::Matrix<double, 19, 6> coupled_gain =
         coupled_posterior.leftCols<6>();
     const Eigen::Matrix<double, 6, 1> directional_rhs =

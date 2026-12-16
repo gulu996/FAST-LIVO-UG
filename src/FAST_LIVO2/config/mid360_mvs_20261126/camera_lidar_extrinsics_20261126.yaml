@@ -1,0 +1,10 @@
+# Offline four-scene calibration, 2026-11-26. Units: metres.
+# Direction: p_camera = Rcl * p_lidar + Pcl.
+# Load these keys AFTER the base mid360.yaml, or replace only its Rcl/Pcl entries.
+# Does not calibrate LiDAR-IMU, GNSS/UWB lever arms, time offset or table attitude.
+# 16-center fit RMSE: 0.0082597653 m. Not an absolute accuracy guarantee.
+extrin_calib:
+  Rcl: [-0.030263719028, -0.999428225267, -0.015077461663,
+        0.339807722012, 0.003898538076, -0.940486849170,
+        0.940007882612, -0.033586067654, 0.339495444281]
+  Pcl: [-0.009207925031, -0.113851738163, -0.000415482465]

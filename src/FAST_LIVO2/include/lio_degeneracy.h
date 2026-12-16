@@ -111,6 +111,93 @@ inline LioObservabilityMetrics analyzeLioPoseInformation(
   return result;
 }
 
+// Restrict the Schur complement to the plane normal to measured gravity.
+// Projecting a tilted 3-D eigenvector onto that plane can suppress a strong axis.
+inline Eigen::Matrix3d lioWeakHorizontalProjector(
+    const LioObservabilityMetrics &metrics, const Eigen::Vector3d &gravity,
+    double ratio, double absolute_floor = 0.0)
+{
+  if (!metrics.valid || !gravity.allFinite() || gravity.norm() < 1e-6)
+    return Eigen::Matrix3d::Zero();
+  const Eigen::Vector3d up = gravity.normalized();
+  Eigen::Matrix<double, 3, 2> basis;
+  basis.col(0) = up.unitOrthogonal();
+  basis.col(1) = up.cross(basis.col(0));
+  const Eigen::Matrix2d horizontal =
+      basis.transpose() * metrics.conditional_translation_information * basis;
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> solver;
+  solver.computeDirect(horizontal);
+  if (solver.info() != Eigen::Success) return Eigen::Matrix3d::Zero();
+  const double cutoff = std::max(absolute_floor, ratio * metrics.translation_eigenvalues[2]);
+  Eigen::Matrix3d weak = Eigen::Matrix3d::Zero();
+  for (int i = 0; i < 2; ++i)
+    if (solver.eigenvalues()[i] < cutoff || solver.eigenvalues()[i] <= 1e-12)
+    {
+      const Eigen::Vector3d axis = basis * solver.eigenvectors().col(i);
+      weak += axis * axis.transpose();
+    }
+  return weak;
+}
+
+// Only consecutive accepted, clear scans count towards recovery. A timeout
+// cannot supply evidence that the map is safe to write again.
+inline bool updateLioMapFreeze(bool frozen, bool request, bool healthy,
+                               int recovery_required, int &recovery)
+{
+  if (request || !frozen || !healthy)
+  {
+    recovery = 0;
+    return request || frozen;
+  }
+  if (++recovery < recovery_required) return true;
+  recovery = 0;
+  return false;
+}
+
+struct LioDegeneracyMapFreezeInput
+{
+  bool map_guard_enabled = false;
+  bool freeze_on_degeneracy = true;
+  bool is_severely_degenerate = false;
+  bool direction_conflict = false;
+  bool committed = false;
+  int committed_map_inserts = 0;
+  int min_warmup_map_inserts = 15;
+  double predicted_speed_mps = std::numeric_limits<double>::quiet_NaN();
+  double step_displacement_m = std::numeric_limits<double>::quiet_NaN();
+  double stationary_speed_threshold_mps = 0.05;
+  double stationary_step_threshold_m = 0.01;
+};
+
+// Three-state severe-degeneracy map freeze request policy:
+// 1. Initial map warmup (< min_warmup_map_inserts committed inserts): allow
+//    base map construction unless an explicit direction conflict is present.
+// 2. Verified stationary (finite speed < stationary_speed_threshold_mps AND
+//    finite inter-scan displacement < stationary_step_threshold_m, no conflict):
+//    allow stationary scans without pointless freeze.
+// 3. Moving (including slow crawling, e.g. 0.10-0.25 m/s) or non-finite motion:
+//    request severe-degeneracy freeze.
+inline bool shouldRequestLioDegeneracyMapFreeze(const LioDegeneracyMapFreezeInput &input)
+{
+  if (!input.map_guard_enabled || !input.freeze_on_degeneracy || !input.is_severely_degenerate)
+    return false;
+  if (input.direction_conflict)
+    return true;
+  if (!input.committed)
+    return false;
+  if (input.committed_map_inserts < std::max(0, input.min_warmup_map_inserts))
+    return false;
+  const bool motion_finite =
+      std::isfinite(input.predicted_speed_mps) && std::isfinite(input.step_displacement_m);
+  const bool verified_stationary =
+      motion_finite &&
+      input.predicted_speed_mps >= 0.0 &&
+      input.step_displacement_m >= 0.0 &&
+      input.predicted_speed_mps < input.stationary_speed_threshold_mps &&
+      input.step_displacement_m < input.stationary_step_threshold_m;
+  return !verified_stationary;
+}
+
 inline Eigen::Vector3d lioTranslationInformationWeights(
     const LioObservabilityMetrics &metrics,
     double damping_eigenvalue)

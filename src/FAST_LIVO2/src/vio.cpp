@@ -3348,6 +3348,28 @@ void VIOManager::retrieveFromVisualSparseMap(cv::Mat img, vector<pointWithVar> &
   }
 }
 
+// The pyramid can accumulate several small rotations into a correction that
+// moves an entire low-correlation patch off its predicted support. Vote once
+// per patch, not once per pixel. Rcw/Pcw are the final EKF camera pose.
+bool VIOManager::unsupportedVisualInnovation(const StatesGroup &prior) const
+{
+  const M3D R0 = Rci * prior.rot_end.transpose();
+  const V3D t0 = Pci - R0 * prior.pos_end;
+  int conflicts = 0;
+  for (int i = 0; i < total_points; ++i)
+  {
+    if (visual_submap->ncc_scores[i] >= ncc_thre) continue;
+    const V3D &p = visual_submap->voxel_points[i]->pos_;
+    const V3D before = R0 * p + t0, after = Rcw * p + Pcw;
+    const double radius = std::ldexp(double(patch_size_half), visual_submap->search_levels[i]);
+    if (before.z() > 0 && after.z() > 0 &&
+        (cam->world2cam(after) - cam->world2cam(before)).squaredNorm() <= radius * radius)
+      continue;
+    if (++conflicts * 2 > total_points) return true;
+  }
+  return false;
+}
+
 bool VIOManager::computeJacobianAndUpdateEKF(cv::Mat img)
 {
   const StatesGroup state_before_ekf = *state;
@@ -4342,7 +4364,7 @@ bool VIOManager::updateState(cv::Mat img, int level)
     G = old_gain;
     any_update = old_any_update;
   };
-  float last_error = std::numeric_limits<float>::max();
+  double last_error = std::numeric_limits<double>::max();
 
   const int H_DIM = total_points * patch_size_total;
   const int img_step = static_cast<int>(img.step);
@@ -4363,7 +4385,6 @@ bool VIOManager::updateState(cv::Mat img, int level)
     Pcw = -Rci * Rwi.transpose() * Pwi + Pci;
     Jdp_dt = Rci * Rwi.transpose();
     
-    float error = 0.0;
     int n_meas = 0;
     // int max_threads = omp_get_max_threads();
     // int desired_threads = std::min(max_threads, total_points);
@@ -4371,7 +4392,7 @@ bool VIOManager::updateState(cv::Mat img, int level)
   
     #ifdef MP_EN
       omp_set_num_threads(MP_PROC_NUM);
-      #pragma omp parallel for if(!deterministic_visual_update_en) reduction(+:error, n_meas)
+      #pragma omp parallel for if(!deterministic_visual_update_en) reduction(+:n_meas)
     #endif
     for (int i = 0; i < total_points; i++)
     {
@@ -4463,7 +4484,6 @@ bool VIOManager::updateState(cv::Mat img, int level)
         }
       }
       visual_submap->errors[i] = patch_error;
-      error += patch_error;
     }
 
     if (!z.allFinite() || !H_sub.allFinite())
@@ -4479,7 +4499,9 @@ bool VIOManager::updateState(cv::Mat img, int level)
       break;
     }
 
-    error = error / n_meas;
+    // ponytail: reuse the unweighted residuals; a float OpenMP reduction can
+    // change the uphill/rollback decision with thread completion order.
+    const double error = z.squaredNorm() / n_meas;
     if (!std::isfinite(error) || !z.allFinite() || !H_sub.allFinite() ||
         !std::isfinite(img_point_cov) || img_point_cov <= 0.0)
     {
@@ -5307,6 +5329,7 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg,
                               double img_time, bool tracking_only_dry_run)
 {
   last_visual_update_accepted = false;
+  last_visual_innovation_rejected = false;
   current_visual_process_begin_wall_time = omp_get_wtime();
   last_visual_map_supply = VisualMapSupplyDiagnostics();
   last_visual_adaptive_covariance_shadow = VisualAdaptiveCovarianceShadowDiagnostics();
@@ -5725,7 +5748,7 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg,
       last_visual_vertical_coverage >= relaxed_min_vertical_coverage;
   current_visual_adaptive_covariance_relaxed_update =
       last_visual_adaptive_covariance_relaxed_gate_pass;
-  if (total_points >= 15)
+  if (total_points >= 15 || (timing_log_enable && total_points > 0))
     prepareVisualAdaptiveCovarianceDiagnostics(
         current_visual_adaptive_covariance_relaxed_update);
   const bool regular_relaxed_track_gate_pass =
@@ -5788,8 +5811,11 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg,
                                  degeneracy_relaxed_min_retrieve_points * patch_size_total);
     visual_ekf_updated = computeJacobianAndUpdateEKF(img);
     min_update_meas = configured_min_update_meas;
+    last_visual_innovation_rejected = visual_update_guard_en && visual_ekf_updated &&
+        !last_visual_degeneracy_relaxed_track_gate_pass &&
+        unsupportedVisualInnovation(state_before_visual_update);
 
-    if (run_aruco_this_frame)
+    if (run_aruco_this_frame && !last_visual_innovation_rejected)
     {
       const double t_aruco_update_begin = omp_get_wtime();
       routeLandmarkObservations();
@@ -6077,6 +6103,11 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg,
     {
       visual_update_rejected_by_guard = true;
       visual_update_reject_reason = "non_finite_state";
+    }
+    else if (last_visual_innovation_rejected)
+    {
+      visual_update_rejected_by_guard = true;
+      visual_update_reject_reason = "unsupported_visual_innovation";
     }
     else if (visual_update_trans_m > std::max(0.01, visual_update_max_trans_m))
     {

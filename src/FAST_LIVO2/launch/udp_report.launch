@@ -1,0 +1,7 @@
+<launch>
+  <arg name="config" default="$(find fast_livo)/config/udp_report.yaml"/>
+  <node pkg="fast_livo" type="udp_report_node.py" name="udp_position_reporter" output="screen">
+    <env name="PYTHONDONTWRITEBYTECODE" value="1"/>
+    <param name="config" value="$(arg config)"/>
+  </node>
+</launch>

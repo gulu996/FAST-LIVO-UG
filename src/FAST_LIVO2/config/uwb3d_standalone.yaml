@@ -1,0 +1,53 @@
+# Pure gravity-aligned LIVO + 3-D ranges. No GNSS adapter or GNSS factors.
+gnss_fusion:
+  enable: false
+uav:
+  gravity_align_en: true
+rtk_backend:
+  enable: true
+  raw_odom_topic: /backend/livo_odom_raw
+  raw_odom_gravity_aligned: true
+  livo_gravity_consistency_en: true
+  optimized_odom_topic: /rtk_backend/optimized_odom
+  uwb_factor_backend_en: true
+  uwb_range_topic: /uwb/backend_ranges
+  uwb_association_max_dt_s: 0.05
+  uwb_max_nis: 9.0                  # always uses nominal sensor noise
+  uwb_huber_delta: 1.5
+  uwb_alignment_min_samples: 120   # valid causal matches, 12..2048
+  uwb_alignment_min_span_m: 8.0    # minimum horizontal motion
+  uwb_alignment_max_median_m: 0.20 # maximum median absolute range residual per anchor
+  uwb_ramp_s: 5.0                  # linear information ramp after lock
+  lag_seconds: 20.0
+  # Optional <raw_odom_topic>/diagnostics. Uses the latest valid diagnostic at
+  # or before the range timestamp (age <= 0.5 s); subsequent healthy diagnostics
+  # immediately clear prior degradation. Any active is_degenerate, map_frozen or
+  # lio_hold_active restores nominal range precision (still subject to ramp and
+  # Huber); visual_innovation_rejected is diagnostic-only. When healthy or when
+  # flags are absent/stale, multi-anchor innovation consistency may still boost
+  # weights.
+  uwb_adaptive_noise_en: true      # false restores static range and legacy motion noise
+  uwb_livo_sigma_per_lag_m: 0.05   # per-axis LIVO translation std over one lag (standalone adaptive only)
+  uwb_healthy_sigma_scale: 4.0     # healthy sigma per lag per anchor, in nominal units (>=1)
+  save_results: false
+  save_text_log: false
+uwb:
+  # An external driver publishes stamped UwbRangeArray directly to the backend.
+  # Disable the frontend's serial/file relay to avoid duplicate observations.
+  input_mode: disabled
+  time_offset_s: 0.0
+  range_noise_m: 0.15
+  min_range_m: 0.5
+  max_range_m: 150.0
+  max_residual_m: 2.0
+  tag_offset_body: [0.0, 0.0, 0.0] # replace with IMU-to-tag lever arm in body axes
+  # true requires three non-collinear surveyed anchors and observable motion.
+  # For coplanar anchors vary height to resolve the vertical reflection.
+  # false means anchors are already expressed in the raw LIVO frame.
+  anchor_frame_align_en: true
+  # Example only. Replace IDs, coordinates (gravity up, metres) and biases.
+  # The backend applies corrected_range = raw_range - range_bias_m exactly once.
+  anchors:
+    - {id: 100, position: [0.0, 0.0, 1.5], range_bias_m: 0.0}
+    - {id: 101, position: [12.0, 0.0, 2.0], range_bias_m: 0.0}
+    - {id: 102, position: [3.0, 9.0, 1.0], range_bias_m: 0.0}

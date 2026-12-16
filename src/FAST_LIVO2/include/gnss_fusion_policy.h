@@ -34,9 +34,13 @@ inline bool loadGnssFusionPolicy(ros::NodeHandle &nh,
     return false;
   }
   ros::NodeHandle private_nh("~");
+  // The private switch requires an explicit policy. It must never turn an
+  // explicit global false into an implicit GNSS request.
+  policy = GnssFusionPolicy{};
   private_nh.param<bool>("use_gnss_fusion_enable", policy.managed, false);
-  if (!policy.managed) return true;
+  if (!nh.hasParam("gnss_fusion/enable") && !policy.managed) return true;
+  policy.managed = true;
   if (nh.getParam("gnss_fusion/enable", policy.enabled)) return true;
-  ROS_ERROR("[GNSS_FUSION] Missing required gnss_fusion/enable parameter.");
+  ROS_ERROR("[GNSS_FUSION] Missing or invalid gnss_fusion/enable boolean.");
   return false;
 }

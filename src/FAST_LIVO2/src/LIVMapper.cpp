@@ -11,11 +11,12 @@ which is included as part of this source code package.
 */
 
 #include "LIVMapper.h"
+#include <diagnostic_msgs/DiagnosticArray.h>
+#include "time_order_probe.h"
 #include "gnss_fusion_policy.h"
 #include "livo_point_time_split.h"
 #include "run_log_directory.h"
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cctype>
 #include <filesystem>
 #include <iomanip>
@@ -25,7 +26,6 @@ which is included as part of this source code package.
 #include <netinet/in.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/socket.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -169,11 +169,6 @@ LIVMapper::~LIVMapper()
   if (fout_visual_image_flow.is_open()) fout_visual_image_flow.flush();
   if (fout_livo_scan_contract.is_open()) fout_livo_scan_contract.flush();
   if (uwb_manager) uwb_manager->shutdown();
-  if (udp_socket_fd_ >= 0)
-  {
-    ::close(udp_socket_fd_);
-    udp_socket_fd_ = -1;
-  }
 }
 
 void LIVMapper::readParameters(ros::NodeHandle &nh)
@@ -370,6 +365,10 @@ void LIVMapper::readParameters(ros::NodeHandle &nh)
                    vio_visual_observability_relative_eigen_threshold_);
   nh.param<double>("vio/visual_observability_absolute_eigen_threshold",
                    vio_visual_observability_absolute_eigen_threshold_, 0.0);
+  nh.param<int>("diagnostics/event_interval_frames", event_interval_frames_, 200);
+  nh.param<int>("lio/reject_hold_frames", reject_hold_frames_, 5);
+  if (event_interval_frames_ < 0 || reject_hold_frames_ < 0)
+    throw std::invalid_argument("diagnostics/event_interval_frames and lio/reject_hold_frames must be nonnegative");
   nh.param<int>("diagnostics/console_interval_frames", diagnostics_console_interval_frames_, 20);
   nh.param<int>("diagnostics/csv_flush_interval_rows", diagnostics_csv_flush_interval_rows_, 100);
   nh.param<bool>("diagnostics/livo_scan_contract_en",
@@ -480,10 +479,6 @@ void LIVMapper::readParameters(ros::NodeHandle &nh)
   nh.param<bool>("pcd_save/colmap_output_en", colmap_output_en, false);
   nh.param<double>("pcd_save/filter_size_pcd", filter_size_pcd, 0.5);
   nh.param<int>("pcd_save/max_cache_points", pcd_cache_max_points, 300000);
-  nh.param<bool>("udp_report/en", udp_report_en, false);
-  nh.param<std::string>("udp_report/target_ip", udp_target_ip_, "127.0.0.1");
-  nh.param<int>("udp_report/target_port", udp_report_port_, 9000);
-  nh.param<std::string>("udp_report/device_id", udp_device_id_, "fast_livo2");
   nh.param<vector<double>>("extrin_calib/extrinsic_T", extrinT, vector<double>());
   nh.param<vector<double>>("extrin_calib/extrinsic_R", extrinR, vector<double>());
   nh.param<vector<double>>("extrin_calib/Pcl", cameraextrinT, vector<double>());
@@ -968,7 +963,6 @@ void LIVMapper::initializeComponents(ros::NodeHandle &nh)
            visual_adaptive_covariance_k_ncc_, visual_adaptive_covariance_k_level_,
            visual_adaptive_covariance_k_photo_, visual_adaptive_covariance_scale_max_,
            IMG_POINT_COV);
-  initializeUdpReporter();
 
   p_imu->set_extrinsic(extT, extR);
   p_imu->set_gyr_cov_scale(V3D(gyr_cov, gyr_cov, gyr_cov));
@@ -1025,6 +1019,12 @@ void LIVMapper::initializeFiles()
             << "wall_time_s,sensor_time_s,rss_mb,lio_root_voxels,lio_octree_nodes,visual_voxels,visual_points,pcd_cache_points,image_buffer_size,imu_buffer_size,lidar_buffer_size\n";
       }
     }
+    fout_motion_events.open(save_path + "motion_events.csv");
+    fout_motion_events << std::setprecision(17)
+        << "timestamp,relative_s,kind,lio_id,accepted,propagation_committed,"
+           "imu_px,imu_py,imu_pz,imu_vx,imu_vy,imu_vz,update_px,update_py,update_pz,"
+           "update_vx,update_vy,update_vz,vx,vy,vz,normals,nxx,nxy,nxz,nyy,nyz,nzz,"
+           "vertical_normals,horizontal_normals,patches,photo_mean,photo_p90,depth_p10,depth_p50,depth_p90\n";
     fout_lio_degeneracy.open(save_path + "lio_degeneracy.csv", std::ios::out);
     if (fout_lio_degeneracy.is_open())
     {
@@ -1054,7 +1054,7 @@ void LIVMapper::initializeFiles()
           << "weak_rotation_direction_body_x,weak_rotation_direction_body_y,weak_rotation_direction_body_z,"
           << "weak_translation_direction_body_x,weak_translation_direction_body_y,weak_translation_direction_body_z,"
           << "weak_translation_vertical_abs,delta_rotation_vector_x,delta_rotation_vector_y,delta_rotation_vector_z,"
-          << "delta_roll_deg,delta_pitch_deg,delta_yaw_deg,delta_rotation_deg\n";
+          << "delta_roll_deg,delta_pitch_deg,delta_yaw_deg,delta_rotation_deg,observability_valid,map_frozen,commit\n";
     }
     else
     {
@@ -1217,7 +1217,7 @@ void LIVMapper::initializeFiles()
       fout_runtime_events
           << "timestamp,final,lidar_received,imu_received,image_received,image_synced,"
              "image_processed,lio_attempted,lio_committed,lio_rejected,vio_attempted,"
-             "vio_accepted,vio_rejected,buffer_overflow\n";
+             "vio_accepted,vio_rejected,buffer_overflow,buffer_overflow_count,consecutive_lio_rejects,lio_hold_active\n";
     }
     if (voxelmap_manager && voxelmap_manager->config_setting_.directional_shadow_enable)
     {
@@ -1519,11 +1519,40 @@ void LIVMapper::logLioMotionConsistency()
   }
 }
 
-void LIVMapper::logRuntimeEventCounts(bool final_snapshot)
+void LIVMapper::updateLioHealth(bool committed)
 {
-  const bool periodic_snapshot = runtime_events_.lio_attempted > 0 &&
-      runtime_events_.lio_attempted % 200 == 0;
-  if (!final_snapshot && !periodic_snapshot) return;
+  ++runtime_events_.lio_attempted;
+  if (committed)
+  {
+    ++runtime_events_.lio_committed;
+    runtime_events_.consecutive_lio_rejects = 0;
+  }
+  else
+  {
+    ++runtime_events_.lio_rejected;
+    ++runtime_events_.consecutive_lio_rejects;
+  }
+  const bool was_held = lio_hold_active_;
+  lio_hold_active_ = imu_en && reject_hold_frames_ > 0 &&
+      runtime_events_.consecutive_lio_rejects >= static_cast<uint64_t>(reject_hold_frames_);
+  if (lio_hold_active_)
+  {
+    // ponytail: bound blind translation at scan boundaries, not relocalization.
+    // Keep IMU time, rotation, growing covariance and any accepted in-scan VIO.
+    _state.pos_end = pre_prediction_position_;
+    _state.vel_end.setZero();
+    if (!was_held) prop_imu_buffer.clear();
+  }
+  if (was_held != lio_hold_active_)
+    ROS_WARN("[LIO_HOLD] active=%d timestamp=%.9f consecutive_lio_rejects=%lu",
+             int(lio_hold_active_), LidarMeasures.last_lio_update_time, runtime_events_.consecutive_lio_rejects);
+  logRuntimeEventCounts(false, was_held != lio_hold_active_);
+}
+
+void LIVMapper::logRuntimeEventCounts(bool final_snapshot, bool transition)
+{
+  if (!final_snapshot && !transition &&
+      (!event_interval_frames_ || runtime_events_.lio_attempted % event_interval_frames_ != 0)) return;
   const double timestamp = LidarMeasures.last_lio_update_time;
   if (fout_runtime_events.is_open())
   {
@@ -1534,20 +1563,58 @@ void LIVMapper::logRuntimeEventCounts(bool final_snapshot)
         << runtime_events_.image_processed << ',' << runtime_events_.lio_attempted << ','
         << runtime_events_.lio_committed << ',' << runtime_events_.lio_rejected << ','
         << runtime_events_.vio_attempted << ',' << runtime_events_.vio_accepted << ','
-        << runtime_events_.vio_rejected << ',' << runtime_events_.buffer_overflow << '\n';
-    if (final_snapshot) fout_runtime_events.flush();
+        << runtime_events_.vio_rejected << ',' << runtime_events_.buffer_overflow << ','
+        << runtime_events_.buffer_overflow << ',' << runtime_events_.consecutive_lio_rejects
+        << ',' << int(lio_hold_active_) << '\n';
+    fout_runtime_events.flush();
   }
-  if (final_snapshot || periodic_snapshot)
-  {
-    ROS_INFO("[EVENT_COUNTS] final=%d lidar=%lu imu=%lu image=%lu image_synced=%lu image_processed=%lu lio=%lu/%lu/%lu vio=%lu/%lu/%lu overflow=%lu",
+  ROS_INFO("[EVENT_COUNTS] final=%d lidar=%lu imu=%lu image=%lu image_synced=%lu image_processed=%lu lio=%lu/%lu/%lu vio=%lu/%lu/%lu overflow=%lu buffer_overflow_count=%lu consecutive_lio_rejects=%lu lio_hold_active=%d",
              static_cast<int>(final_snapshot), runtime_events_.lidar_received,
              runtime_events_.imu_received, runtime_events_.image_received,
              runtime_events_.image_synced, runtime_events_.image_processed,
              runtime_events_.lio_attempted, runtime_events_.lio_committed,
              runtime_events_.lio_rejected, runtime_events_.vio_attempted,
              runtime_events_.vio_accepted, runtime_events_.vio_rejected,
-             runtime_events_.buffer_overflow);
+             runtime_events_.buffer_overflow, runtime_events_.buffer_overflow,
+             runtime_events_.consecutive_lio_rejects, int(lio_hold_active_));
+}
+
+void LIVMapper::publishEmptyScanLioHealthDiagnostic()
+{
+  if (pubLioDiagnostics && pubLioDiagnostics.getNumSubscribers())
+  {
+    diagnostic_msgs::DiagnosticArray msg;
+    msg.header.stamp.fromSec(LidarMeasures.last_lio_update_time);
+    msg.header.frame_id = raw_backend_odom_frame_id_;
+    msg.status.resize(1);
+    auto &status = msg.status.front();
+    status.name = "fast_livo/lio_degeneracy";
+    status.hardware_id = raw_backend_body_frame_id_;
+    status.level = diagnostic_msgs::DiagnosticStatus::WARN;
+    status.message = "empty_or_rejected_scan";
+    auto add = [&](const char *key, double value) {
+      diagnostic_msgs::KeyValue kv;
+      kv.key = key;
+      std::ostringstream out;
+      out << std::setprecision(17) << value;
+      kv.value = out.str();
+      status.values.push_back(kv);
+    };
+    const int lio_frame_id = voxelmap_manager ? voxelmap_manager->current_frame_id_ : 0;
+    add("frame_id", lio_frame_id);
+    add("commit", 0);
+    add("observability_valid", 0);
+    add("translation_eigenvalue_min", 0.0);
+    add("translation_condition_number", std::numeric_limits<double>::infinity());
+    add("is_degenerate", 0);
+    add("state_intervention_applied", 0);
+    add("map_frozen", lio_map_guard_active_);
+    add("lio_hold_active", lio_hold_active_);
+    add("visual_innovation_rejected", visual_innovation_rejected_);
+    add("map_inserted", 0);
+    pubLioDiagnostics.publish(msg);
   }
+  visual_innovation_rejected_ = false;
 }
 
 void LIVMapper::logLioDegeneracy(bool map_insert_skipped,
@@ -1573,6 +1640,44 @@ void LIVMapper::logLioDegeneracy(bool map_insert_skipped,
     weak_translation_body = predicted.rot_end.transpose() * metrics.weak_translation_direction_world;
   const double timestamp = LidarMeasures.last_lio_update_time;
   const int lio_frame_id = voxelmap_manager->current_frame_id_;
+
+  if (pubLioDiagnostics && pubLioDiagnostics.getNumSubscribers())
+  {
+    diagnostic_msgs::DiagnosticArray msg;
+    msg.header.stamp.fromSec(timestamp);
+    msg.header.frame_id = raw_backend_odom_frame_id_;
+    msg.status.resize(1);
+    auto &status = msg.status.front();
+    status.name = "fast_livo/lio_degeneracy";
+    status.hardware_id = raw_backend_body_frame_id_;
+    status.level = (!metrics.valid || !diagnostics.commit || diagnostics.is_degenerate ||
+                    lio_map_guard_active_ || diagnostics.state_intervention_applied ||
+                    visual_innovation_rejected_)
+                       ? diagnostic_msgs::DiagnosticStatus::WARN : diagnostic_msgs::DiagnosticStatus::OK;
+    status.message = diagnostics.convergence_status;
+    auto add = [&](const char *key, double value) {
+      diagnostic_msgs::KeyValue kv;
+      kv.key = key;
+      std::ostringstream out;
+      out << std::setprecision(17) << value;
+      kv.value = out.str();
+      status.values.push_back(kv);
+    };
+    add("frame_id", lio_frame_id);
+    add("commit", diagnostics.commit);
+    add("observability_valid", metrics.valid);
+    add("translation_eigenvalue_min", metrics.translation_eigenvalues[0]);
+    add("translation_condition_number", metrics.translation_condition_number);
+    add("is_degenerate", diagnostics.is_degenerate);
+    add("state_intervention_applied", diagnostics.state_intervention_applied);
+    add("map_frozen", lio_map_guard_active_);
+    add("lio_hold_active", lio_hold_active_);
+    add("visual_innovation_rejected", visual_innovation_rejected_);
+    add("map_inserted", diagnostics.map_inserted);
+    pubLioDiagnostics.publish(msg);
+  }
+  // Multiple images can arrive between two scans. Report any rejection once.
+  visual_innovation_rejected_ = false;
 
   std::ostringstream line;
   line << std::setprecision(9)
@@ -1607,6 +1712,8 @@ void LIVMapper::logLioDegeneracy(bool map_insert_skipped,
        << " direction_conflict=" << static_cast<int>(diagnostics.direction_conflict)
        << " direction_conflict_consecutive_frames=" << diagnostics.direction_conflict_consecutive_frames
        << " state_intervention_applied=" << static_cast<int>(diagnostics.state_intervention_applied)
+       << " observability_valid=" << static_cast<int>(metrics.valid)
+       << " map_frozen=" << static_cast<int>(lio_map_guard_active_)
        << " map_guard_requested=" << static_cast<int>(map_guard_requested)
        << " map_guard_enforced=" << static_cast<int>(map_guard_enforced)
        << " map_insert_skipped=" << static_cast<int>(map_insert_skipped)
@@ -1688,7 +1795,9 @@ void LIVMapper::logLioDegeneracy(bool map_insert_skipped,
       << delta_roll * rad_to_deg << ','
       << delta_pitch * rad_to_deg << ','
       << delta_yaw * rad_to_deg << ','
-      << delta_rotation_vector.norm() * rad_to_deg << '\n';
+      << delta_rotation_vector.norm() * rad_to_deg << ','
+      << static_cast<int>(metrics.valid) << ',' << static_cast<int>(lio_map_guard_active_) << ','
+      << static_cast<int>(diagnostics.commit) << '\n';
   ++lio_diagnostics_pending_rows_;
   if (lio_diagnostics_pending_rows_ >= diagnostics_csv_flush_interval_rows_)
   {
@@ -1782,62 +1891,6 @@ void LIVMapper::logLioDirectionalShadow()
   }
 }
 
-void LIVMapper::initializeUdpReporter()
-{
-  if (!udp_report_en) return;
-  if (udp_target_ip_.empty() || udp_report_port_ <= 0 || udp_report_port_ > 65535)
-  {
-    ROS_WARN("[UDP] Invalid target config, reporting disabled.");
-    udp_report_en = false;
-    return;
-  }
-
-  udp_socket_fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
-  if (udp_socket_fd_ < 0)
-  {
-    ROS_WARN("[UDP] Failed to create socket, reporting disabled.");
-    udp_report_en = false;
-    return;
-  }
-
-  udp_target_addr_ = {};
-  udp_target_addr_.sin_family = AF_INET;
-  udp_target_addr_.sin_port = htons(static_cast<uint16_t>(udp_report_port_));
-  if (::inet_pton(AF_INET, udp_target_ip_.c_str(), &udp_target_addr_.sin_addr) != 1)
-  {
-    ROS_WARN("[UDP] Invalid target IP '%s', reporting disabled.", udp_target_ip_.c_str());
-    ::close(udp_socket_fd_);
-    udp_socket_fd_ = -1;
-    udp_report_en = false;
-    return;
-  }
-
-  udp_socket_ready_ = true;
-  sendUdpMessage(std::string("DEVICE_ID ") + udp_device_id_);
-  ROS_INFO("[UDP] Reporting enabled for %s:%d", udp_target_ip_.c_str(), udp_report_port_);
-}
-
-void LIVMapper::sendUdpMessage(const std::string &message)
-{
-  if (!udp_report_en || !udp_socket_ready_ || udp_socket_fd_ < 0 || message.empty()) return;
-
-  const ssize_t sent = ::sendto(udp_socket_fd_, message.c_str(), message.size(), 0,
-                                reinterpret_cast<const sockaddr *>(&udp_target_addr_), sizeof(udp_target_addr_));
-  if (sent < 0)
-  {
-    ROS_WARN_THROTTLE(5.0, "[UDP] Failed to send packet to %s:%d.", udp_target_ip_.c_str(), udp_report_port_);
-  }
-}
-
-void LIVMapper::sendUdpPose(const Eigen::Vector3d &position)
-{
-  std::ostringstream oss;
-  oss << std::fixed << std::setprecision(6)
-      << "POSE " << ros::Time::now().toSec() << ' '
-      << position.x() << ' ' << position.y() << ' ' << position.z();
-  sendUdpMessage(oss.str());
-}
-
 void LIVMapper::initializeSubscribersAndPublishers(ros::NodeHandle &nh, image_transport::ImageTransport &it) 
 {
   if (lidar_en)
@@ -1865,6 +1918,8 @@ void LIVMapper::initializeSubscribersAndPublishers(ros::NodeHandle &nh, image_tr
   nh.param<std::string>("rtk_backend/body_frame_id",
                         raw_backend_body_frame_id_,
                         raw_backend_body_frame_id_);
+  pubLioDiagnostics = nh.advertise<diagnostic_msgs::DiagnosticArray>(
+      raw_backend_odom_topic_ + "/diagnostics", 100);
   pubRawBackendOdom =
       nh.advertise<nav_msgs::Odometry>(raw_backend_odom_topic_, 100);
   if (fullstate_shadow_enable_)
@@ -2056,7 +2111,7 @@ void LIVMapper::processImu()
   const double event_time = LidarMeasures.lio_vio_flg != VIO
       ? LidarMeasures.measures.back().lio_time
       : LidarMeasures.measures.back().vio_time;
-  if (event_time < LidarMeasures.last_lio_update_time - 1e-6)
+  if (event_time < LidarMeasures.last_lio_update_time)
     throw std::logic_error("sensor event would move the estimator timestamp backwards");
 
   if (slam_mode_ == LIVO && !p_imu->imu_need_init)
@@ -2064,6 +2119,8 @@ void LIVMapper::processImu()
     imu_working_.begin(_state, *p_imu);
     imu_vio_accepted_before_ = runtime_events_.vio_accepted;
   }
+  pre_prediction_velocity_ = _state.vel_end;
+  pre_prediction_position_ = _state.pos_end;
   const auto &coverage_group = LidarMeasures.measures.back();
   const bool coverage_working = !p_imu->imu_need_init && !coverage_group.imu.empty() &&
       coverage_group.imu.back()->header.stamp.toSec() > event_time;
@@ -2115,6 +2172,10 @@ void LIVMapper::stateEstimationAndMapping()
   static int vio_dispatch_count = 0;
   static int lio_dispatch_count = 0;
 
+  const auto vio_before = runtime_events_.vio_attempted;
+  const auto vio_commits = runtime_events_.vio_accepted;
+  const auto lio_before = runtime_events_.lio_attempted;
+  bool lio_accepted = false;
   switch (LidarMeasures.lio_vio_flg)
   {
     case VIO:
@@ -2141,14 +2202,24 @@ void LIVMapper::stateEstimationAndMapping()
                   << " (VIO dispatched=" << vio_dispatch_count << ")" << std::endl;
       }
       handleLIO();
+      // Empty/unsafe scans after bootstrap have no fresh ICP diagnostics.
+      if (runtime_events_.lio_attempted != lio_before)
+        lio_accepted = voxelmap_manager->getLastLioDiagnostics().commit;
+      else if (lidar_map_inited)
+      {
+        updateLioHealth(false);
+        publishEmptyScanLioHealthDiagnostic();
+      }
       if (slam_mode_ == LIVO) logLivoScanContract();
       break;
   }
   snapStateForDeterminism(_state);
+  const V3D predicted_position = state_propagat.pos_end;
+  const V3D predicted_velocity = state_propagat.vel_end;
   if (slam_mode_ == LIVO && imu_working_.active())
   {
     const bool scan = LidarMeasures.lio_vio_flg == LIO;
-    const bool accepted = scan ? voxelmap_manager->getLastLioDiagnostics().commit
+    const bool accepted = scan ? lio_accepted
         : runtime_events_.vio_accepted > imu_vio_accepted_before_;
     imu_working_.finish(_state, *p_imu, accepted, scan);
     if (accepted || scan)
@@ -2159,6 +2230,49 @@ void LIVMapper::stateEstimationAndMapping()
     state_propagat = _state;
     finishRawBackendOdometry(accepted || scan);
   }
+  if (fout_motion_events.is_open())
+  {
+    const bool visual = LidarMeasures.lio_vio_flg == VIO;
+    const bool accepted = visual ? runtime_events_.vio_accepted > vio_commits : lio_accepted;
+    const bool propagated = !visual || accepted;
+    const double t = LidarMeasures.last_lio_update_time;
+    fout_motion_events << t << ',' << t - _first_lidar_time << ',' << (visual ? "VIO" : "LIO")
+                       << ',' << runtime_events_.lio_attempted << ',' << accepted << ',' << propagated;
+    const auto write = [&](const V3D &v) { fout_motion_events << ',' << v.x() << ',' << v.y() << ',' << v.z(); };
+    // Rejected visual queries roll back their tentative IMU interval as well.
+    write(predicted_position - pre_prediction_position_);
+    write(predicted_velocity - pre_prediction_velocity_);
+    write(propagated ? V3D(_state.pos_end - predicted_position) : V3D::Zero());
+    write(propagated ? V3D(_state.vel_end - predicted_velocity) : V3D::Zero());
+    write(_state.vel_end);
+    M3D scatter = M3D::Zero();
+    int count = 0, vertical = 0, horizontal = 0;
+    if (!visual && runtime_events_.lio_attempted > lio_before)
+      for (const auto &match : voxelmap_manager->ptpl_list_)
+      {
+        const V3D &n = match.normal_;
+        scatter.noalias() += n * n.transpose();
+        ++count;
+        vertical += std::abs(n.z()) >= std::sqrt(0.75);
+        horizontal += std::abs(n.z()) <= 0.5;
+      }
+    fout_motion_events << ',' << count;
+    for (int i = 0; i < 3; ++i)
+      for (int j = i; j < 3; ++j) fout_motion_events << ',' << scatter(i,j);
+    fout_motion_events << ',' << vertical << ',' << horizontal;
+    const auto &photo = vio_manager->last_visual_adaptive_photo_distribution;
+    const auto &depth = vio_manager->last_visual_adaptive_depth_distribution;
+    if (visual && runtime_events_.vio_attempted > vio_before && photo.count && depth.count)
+      fout_motion_events << ',' << photo.count << ',' << photo.mean << ',' << photo.p90 << ','
+                         << depth.p10 << ',' << depth.median << ',' << depth.p90;
+    else
+      fout_motion_events << ",0,nan,nan,nan,nan,nan";
+    fout_motion_events << '\n';
+  }
+  time_order_probe::record(1, LidarMeasures.lio_vio_flg==VIO, next_livo_scan_id_,
+      LidarMeasures.last_lio_update_time,LidarMeasures.last_lio_update_time,
+      LidarMeasures.lidar_frame_beg_time,LidarMeasures.lidar_frame_end_time,
+      *p_imu,_state,LidarMeasures.measures.back().imu,runtime_events_.vio_accepted);
   voxelmap_manager->state_ = _state;
   if (state_update_flg) latest_ekf_state = _state;
 }
@@ -2338,6 +2452,7 @@ void LIVMapper::handleVIO()
                             LidarMeasures.last_lio_update_time - _first_lidar_time,
                             false);
   ++runtime_events_.image_processed;
+  visual_innovation_rejected_ |= vio_manager->last_visual_innovation_rejected;
   if (vio_manager->last_visual_update_accepted)
     ++runtime_events_.vio_accepted;
   else
@@ -2565,6 +2680,7 @@ void LIVMapper::handleLIO()
   {
     lidar_map_inited = true;
     voxelmap_manager->BuildVoxelMap(LidarMeasures.last_lio_update_time);
+    ++lio_committed_map_inserts_;
     note_livo_map_transaction();
   }
 
@@ -2572,19 +2688,13 @@ void LIVMapper::handleLIO()
 
   std::ostringstream lio_iteration_log;
   const bool record_lio_iterations = save_log_en && vio_manager;
-  ++runtime_events_.lio_attempted;
   voxelmap_manager->StateEstimation(
       state_propagat, LidarMeasures.last_lio_update_time,
       record_lio_iterations ? &lio_iteration_log : nullptr);
   voxelmap_manager->runP5SeedBasinShadow(
       state_propagat, LidarMeasures.last_lio_update_time,
       LidarMeasures.last_lio_update_time - _first_lidar_time);
-  if (voxelmap_manager->getLastLioDiagnostics().commit)
-    ++runtime_events_.lio_committed;
-  else
-    ++runtime_events_.lio_rejected;
   _state = voxelmap_manager->state_;
-  publishFullStateShadowGeometry();
   if (save_log_en && vio_manager)
   {
     // Observe the unmodified LIO transaction, before external corrections.
@@ -2612,10 +2722,12 @@ void LIVMapper::handleLIO()
     }
     vio_manager->appendTimingLogLines({lio_iteration_log.str(), health.str()});
   }
+  updateLioHealth(voxelmap_manager->getLastLioDiagnostics().commit);
+  publishFullStateShadowGeometry();
   _pv_list = voxelmap_manager->pv_list_;
   snapStateForDeterminism(_state);
   voxelmap_manager->state_ = _state;
-  publishRawBackendOdometry();
+  if (!lio_hold_active_) publishRawBackendOdometry();
 
   double t2 = omp_get_wtime();
 
@@ -2653,7 +2765,7 @@ void LIVMapper::handleLIO()
   
   euler_cur = RotMtoEuler(_state.rot_end);
   geoQuat = tf::createQuaternionMsgFromRollPitchYaw(euler_cur(0), euler_cur(1), euler_cur(2));
-  publish_odometry(pubOdomAftMapped);
+  if (!lio_hold_active_) publish_odometry(pubOdomAftMapped);
 
   double t3 = omp_get_wtime();
 
@@ -2667,74 +2779,58 @@ void LIVMapper::handleLIO()
   const bool direction_map_guard_request = map_guard_enabled &&
       lio_config.map_guard_freeze_on_direction_reject &&
       lio_diagnostics.direction_conflict;
-  const bool degeneracy_map_guard_request = map_guard_enabled &&
-      lio_config.map_guard_freeze_on_degeneracy &&
-      lio_diagnostics.is_severely_degenerate;
+  double step_displacement_m = std::numeric_limits<double>::quiet_NaN();
+  if (lio_diagnostics.predicted_state.pos_end.allFinite())
+  {
+    step_displacement_m = has_last_lio_committed_pos_
+        ? (lio_diagnostics.predicted_state.pos_end - last_lio_committed_pos_).norm()
+        : 0.0;
+  }
+  fast_livo::LioDegeneracyMapFreezeInput freeze_input;
+  freeze_input.map_guard_enabled = map_guard_enabled;
+  freeze_input.freeze_on_degeneracy = lio_config.map_guard_freeze_on_degeneracy;
+  freeze_input.is_severely_degenerate = lio_diagnostics.is_severely_degenerate;
+  freeze_input.direction_conflict = lio_diagnostics.direction_conflict;
+  freeze_input.committed = lio_diagnostics.commit;
+  freeze_input.committed_map_inserts = lio_committed_map_inserts_;
+  freeze_input.predicted_speed_mps = lio_diagnostics.predicted_speed_mps;
+  freeze_input.step_displacement_m = step_displacement_m;
+  const bool degeneracy_map_guard_request =
+      fast_livo::shouldRequestLioDegeneracyMapFreeze(freeze_input);
+  if (lio_diagnostics.commit && _state.pos_end.allFinite())
+  {
+    last_lio_committed_pos_ = _state.pos_end;
+    has_last_lio_committed_pos_ = true;
+  }
   const bool map_guard_request = direction_map_guard_request || degeneracy_map_guard_request;
-  std::string map_guard_reason = "none";
-
-  if (!map_guard_enforce)
+  const bool previously_frozen = lio_map_guard_active_;
+  const bool healthy = lio_diagnostics.commit && lio_diagnostics.observability.valid &&
+                       !lio_diagnostics.direction_conflict && !lio_diagnostics.is_severely_degenerate;
+  lio_map_guard_active_ = fast_livo::updateLioMapFreeze(
+      map_guard_enforce && previously_frozen, map_guard_enforce && map_guard_request,
+      healthy, lio_config.map_guard_recovery_consecutive_frames, lio_map_guard_recovery_frames_);
+  if (previously_frozen != lio_map_guard_active_)
   {
-    lio_map_guard_active_ = false;
-    lio_map_guard_hard_limit_latched_ = false;
-    lio_map_guard_recovery_frames_ = 0;
     lio_map_guard_freeze_frames_ = 0;
-    if (lio_config.map_guard_mode == "diagnostic" && map_guard_request)
-      ROS_INFO_THROTTLE(1.0, "[LIO_MAP_GUARD] diagnostic freeze request observed; insertion unchanged");
-  }
-  else if (lio_map_guard_hard_limit_latched_)
-  {
-    if (!map_guard_request)
-    {
-      lio_map_guard_hard_limit_latched_ = false;
-      ROS_INFO("[LIO_MAP_GUARD] hard-limit latch cleared after guard request ended");
-    }
-    map_guard_reason = "hard_limit_degraded_mapping";
-  }
-  else if (map_guard_request)
-  {
-    lio_map_guard_recovery_frames_ = 0;
-    if (!lio_map_guard_active_)
-    {
-      lio_map_guard_freeze_frames_ = 0;
-      lio_map_guard_active_ = true;
-      ROS_WARN("[LIO_MAP_GUARD] map insertion freeze started");
-    }
-    map_guard_reason = direction_map_guard_request ? "direction_guard" : "lidar_degenerate";
-  }
-  else if (lio_map_guard_active_)
-  {
-    ++lio_map_guard_recovery_frames_;
-    map_guard_reason = "recovery_hysteresis";
-    if (lio_map_guard_recovery_frames_ >= lio_config.map_guard_recovery_consecutive_frames)
-    {
-      lio_map_guard_active_ = false;
-      lio_map_guard_recovery_frames_ = 0;
-      lio_map_guard_freeze_frames_ = 0;
-      map_guard_reason = "recovered";
-      ROS_INFO("[LIO_MAP_GUARD] map insertion freeze cleared after %d stable frames",
-               lio_config.map_guard_recovery_consecutive_frames);
-    }
+    lio_map_guard_hard_limit_latched_ = false;
+    if (lio_map_guard_active_) ROS_WARN("[LIO_MAP_GUARD] map insertion freeze started");
+    else ROS_INFO("[LIO_MAP_GUARD] map insertion resumed after stable scans");
   }
 
   const bool p4_map_mutation_allowed = voxelmap_manager->p4MapMutationAllowed(
       LidarMeasures.last_lio_update_time);
-  bool lio_map_guard_enforced = false;
-  if (do_map_update && map_guard_enforce && lio_map_guard_active_)
+  const bool lio_map_guard_enforced = do_map_update && lio_map_guard_active_;
+  const char *map_guard_reason = direction_map_guard_request ? "direction_guard" :
+      (degeneracy_map_guard_request ? "lidar_degenerate" : "recovery_hysteresis");
+  if (lio_map_guard_enforced)
   {
-    if (lio_map_guard_freeze_frames_ >= lio_config.map_guard_maximum_freeze_frames)
+    ++lio_map_guard_freeze_frames_;
+    if (lio_config.map_guard_maximum_freeze_frames > 0 && !lio_map_guard_hard_limit_latched_ &&
+        lio_map_guard_freeze_frames_ >= lio_config.map_guard_maximum_freeze_frames)
     {
-      lio_map_guard_active_ = false;
       lio_map_guard_hard_limit_latched_ = true;
-      lio_map_guard_recovery_frames_ = 0;
-      map_guard_reason = "hard_limit_degraded_mapping";
-      ROS_WARN("[LIO_MAP_GUARD] hard maximum_freeze_frames=%d reached; insertion resumed and re-freeze latched until the request clears",
-               lio_config.map_guard_maximum_freeze_frames);
-    }
-    else
-    {
-      lio_map_guard_enforced = true;
-      ++lio_map_guard_freeze_frames_;
+      ROS_WARN("[LIO_MAP_GUARD] %d frozen updates, waiting for stable committed scans",
+               lio_map_guard_freeze_frames_);
     }
   }
   const bool lio_measurement_rejected = !lio_diagnostics.commit;
@@ -2763,6 +2859,7 @@ void LIVMapper::handleLIO()
   }
   else if (insert_lio_map)
   {
+    ++lio_committed_map_inserts_;
     PointCloudXYZI::Ptr world_lidar(new PointCloudXYZI());
     transformLidar(_state.rot_end, _state.pos_end, feats_down_body, world_lidar);
     for (size_t i = 0; i < world_lidar->points.size(); i++)
@@ -2815,7 +2912,6 @@ void LIVMapper::handleLIO()
                    map_guard_request, lio_map_guard_enforced);
   logLioTransaction();
   logLioMotionConsistency();
-  logRuntimeEventCounts(false);
   logLioDirectionalShadow();
 
   if (p4b_fork_harness_)
@@ -2891,8 +2987,11 @@ void LIVMapper::handleLIO()
   if (!img_en) publish_frame_world(pubLaserCloudFullRes, pubLaserCloudMap, vio_manager);
   if (pub_effect_point_en) publish_effect_world(pubLaserCloudEffect, voxelmap_manager->ptpl_list_);
   if (voxelmap_manager->config_setting_.is_pub_plane_map_) voxelmap_manager->pubVoxelMap();
-  publish_path(pubPath);
-  publish_mavros(mavros_pose_publisher);
+  if (!lio_hold_active_)
+  {
+    publish_path(pubPath);
+    publish_mavros(mavros_pose_publisher);
+  }
 
   double t5 = omp_get_wtime();
 
@@ -2974,9 +3073,58 @@ void LIVMapper::handleLIO()
             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose() << " " << feats_undistort->points.size() << std::endl;
 }
 
-void LIVMapper::savePCD() 
+void LIVMapper::savePCD(bool final)
 {
-  if (pcd_save_en && (pcl_wait_save->points.size() > 0 || pcl_wait_save_intensity->points.size() > 0) && pcd_save_interval < 0) 
+  const size_t cached = pcl_wait_save->size() + pcl_wait_save_intensity->size();
+  if (cached == 0 || (!final && !pcd_save_en)) return;
+  const bool capacity_due = pcd_cache_max_points > 0 &&
+                            cached >= static_cast<size_t>(pcd_cache_max_points);
+  const bool interval_due = pcd_save_interval > 0 && pcd_scan_wait_num >= pcd_save_interval;
+  if (!final && !capacity_due && !interval_due) return;
+  if (pcd_save_interval >= 0 || pcd_index > 0 || capacity_due)
+  {
+    const std::string path = save_path + std::to_string(pcd_index + 1) + ".pcd";
+    const std::string temporary = path + ".tmp";
+    bool writing_started = false;
+    try
+    {
+      if (!pcl_wait_save->empty() && !pcl_wait_save_intensity->empty())
+        throw std::runtime_error("mixed RGB/intensity save buffers");
+      if (fs::exists(path) || fs::exists(temporary))
+        throw std::runtime_error("output already exists: " + path);
+      pcl::PCDWriter writer;
+      writing_started = true;
+      const int status = pcl_wait_save->empty()
+          ? writer.writeBinary(temporary, *pcl_wait_save_intensity)
+          : writer.writeBinary(temporary, *pcl_wait_save);
+      if (status != 0) throw std::runtime_error("PCD writer returned " + std::to_string(status));
+      // Same-directory hard link publishes only a complete file and never overwrites.
+      fs::create_hard_link(temporary, path);
+    }
+    catch (const std::exception &error)
+    {
+      ROS_ERROR("[PCD_SAVE_FAILED] path=%s retained_points=%zu error=%s",
+                path.c_str(), cached, error.what());
+      // Remove only our unfinished staging file so a later retry can succeed.
+      // Keep every cached point; an existing file from another run is untouched.
+      if (writing_started)
+      {
+        std::error_code cleanup_error;
+        fs::remove(temporary, cleanup_error);
+      }
+      return;
+    }
+    std::error_code cleanup_error;
+    fs::remove(temporary, cleanup_error);
+    ++pcd_index;
+    pcd_scan_wait_num = 0;
+    PointCloudXYZRGB().swap(*pcl_wait_save);
+    PointCloudXYZI().swap(*pcl_wait_save_intensity);
+    ROS_INFO("[PCD_SAVED] path=%s points=%zu final=%d capacity_due=%d interval_due=%d frame=camera_init/raw_odom",
+             path.c_str(), cached, final, capacity_due, interval_due);
+    return;
+  }
+  if (final && pcd_save_interval < 0)
   {
     //std::string raw_points_dir = std::string(ROOT_DIR) + "Log/PCD/all_raw_points.pcd";
     //std::string downsampled_points_dir = std::string(ROOT_DIR) + "Log/PCD/all_downsampled_points.pcd";
@@ -3234,7 +3382,7 @@ void LIVMapper::prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D 
 
 void LIVMapper::imu_prop_callback(const ros::TimerEvent &e)
 {
-  if (p_imu->imu_need_init || !new_imu || !ekf_finish_once) { return; }
+  if (lio_hold_active_ || p_imu->imu_need_init || !new_imu || !ekf_finish_once) { return; }
   mtx_buffer_imu_prop.lock();
   new_imu = false; // 控制propagate频率和IMU频率一致
   if (imu_prop_enable && !prop_imu_buffer.empty())
@@ -3497,7 +3645,7 @@ void LIVMapper::imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in)
   }
   // cout<<"got imu: "<<timestamp<<" imu size "<<imu_buffer.size()<<endl;
   mtx_buffer.unlock();
-  if (imu_prop_enable)
+  if (imu_prop_enable && !lio_hold_active_)
   {
     mtx_buffer_imu_prop.lock();
     if (imu_prop_enable && !p_imu->imu_need_init)
@@ -3728,13 +3876,12 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
       lidar_pushed = true;
     }
 
-    // Images older than the already committed state cannot be propagated.
-    // Keep an equal-time image: the scan-end LIO is deliberately dispatched
-    // first and that image is then a valid zero-dt VIO event.
+    // A rejected VIO rolls back IMU state but advances the event cursor.
+    // Match imu_transaction::view strictly. Only an exact tie goes to LIO first.
     mtx_buffer.lock();
     while (!img_time_buffer.empty() &&
            img_time_buffer.front() + exposure_time_init <
-               meas.last_lio_update_time - kTimeEpsilon)
+               meas.last_lio_update_time)
     {
       logVisualImageFlow(img_time_buffer.front() + exposure_time_init,
                          "image_dropped", "older_than_state");
@@ -3746,7 +3893,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     const bool image_inside_scan =
         !p_imu->imu_need_init && !img_time_buffer.empty() &&
         img_time_buffer.front() + exposure_time_init <
-            meas.lidar_frame_end_time - kTimeEpsilon;
+            meas.lidar_frame_end_time;
 
     double event_time = meas.lidar_frame_end_time;
     if (image_inside_scan)
@@ -3763,14 +3910,14 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     }
     else if (!p_imu->imu_need_init &&
              last_timestamp_img + exposure_time_init <
-                 meas.lidar_frame_end_time - kTimeEpsilon)
+                 meas.lidar_frame_end_time)
     {
       // Do not close the scan until the image stream has advanced beyond its
       // endpoint; otherwise a late in-scan image would force backward time.
       return false;
     }
 
-    if (imu_en && last_timestamp_imu < event_time - kTimeEpsilon)
+    if (imu_en && last_timestamp_imu < event_time)
       return false;
 
     MeasureGroup m;
@@ -3785,6 +3932,9 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas)
     }
     if (!p_imu->imu_need_init)
     {
+      time_order_probe::record(0, image_inside_scan, next_livo_scan_id_, event_time,
+          meas.last_lio_update_time, meas.lidar_frame_beg_time, meas.lidar_frame_end_time,
+          *p_imu, _state, imu_buffer, runtime_events_.vio_accepted);
       const auto selected = imu_transaction::view(imu_buffer, *p_imu, event_time);
       if (!selected.ready)
       {
@@ -3959,7 +4109,6 @@ void LIVMapper::publish_frame_world(const ros::Publisher &pubLaserCloudFullRes,c
   {
     int size = feats_undistort->points.size();
     PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
-    static int scan_wait_num = 0;
     
     if (need_rgb_cloud)
     {
@@ -3991,14 +4140,6 @@ void LIVMapper::publish_frame_world(const ros::Publisher &pubLaserCloudFullRes,c
       {
         *pcl_wait_save += *laserCloudWorldRGB;
       }
-      if (pcd_cache_max_points > 0 && pcl_wait_save->size() > static_cast<size_t>(pcd_cache_max_points))
-      {
-        size_t overflow = pcl_wait_save->size() - static_cast<size_t>(pcd_cache_max_points);
-        pcl_wait_save->points.erase(pcl_wait_save->points.begin(), pcl_wait_save->points.begin() + overflow);
-        pcl_wait_save->width = pcl_wait_save->points.size();
-        pcl_wait_save->height = 1;
-        pcl_wait_save->is_dense = false;
-      }
     }
     else
     {
@@ -4028,51 +4169,13 @@ void LIVMapper::publish_frame_world(const ros::Publisher &pubLaserCloudFullRes,c
       {
         *pcl_wait_save_intensity += *pcl_w_wait_pub;
       }
-      if (pcd_cache_max_points > 0 && pcl_wait_save_intensity->size() > static_cast<size_t>(pcd_cache_max_points))
-      {
-        size_t overflow = pcl_wait_save_intensity->size() - static_cast<size_t>(pcd_cache_max_points);
-        pcl_wait_save_intensity->points.erase(pcl_wait_save_intensity->points.begin(), pcl_wait_save_intensity->points.begin() + overflow);
-        pcl_wait_save_intensity->width = pcl_wait_save_intensity->points.size();
-        pcl_wait_save_intensity->height = 1;
-        pcl_wait_save_intensity->is_dense = false;
-      }
     }
 
-    scan_wait_num++;
-    
-    if ((pcl_wait_save->size() > 0 || pcl_wait_save_intensity->size() > 0) && pcd_save_interval > 0 && scan_wait_num >= pcd_save_interval)
-    {
-      pcd_index++;
-      //string all_points_dir(string(string(ROOT_DIR) + "Log/PCD/") + to_string(pcd_index) + string(".pcd"));
-      string all_points_dir(save_path + to_string(pcd_index) + string(".pcd"));
-      /*string all_points_dir(save_path + string("map_dense.pcd"));
-      string downsampled_points_dir(save_path + string("map.pcd"));
-      string downsampled_points_dir2(save_path + string("pose.pcd"));*/
-      pcl::PCDWriter pcd_writer;
-      if (pcd_save_en)
-      {
-        cout << "current scan saved to /PCD/" << all_points_dir << endl;
-        if (img_en)
-        {
-          /*pcl::PointCloud<pcl::PointXYZRGB>::Ptr downsampled_cloud(new pcl::PointCloud<pcl::PointXYZRGB>);
-          pcl::VoxelGrid<pcl::PointXYZRGB> voxel_filter;
-          voxel_filter.setInputCloud(pcl_wait_save);
-          voxel_filter.setLeafSize(filter_size_pcd, filter_size_pcd, filter_size_pcd);
-          voxel_filter.filter(*downsampled_cloud);*/
-
-          //pcd_writer.writeBinary(downsampled_points_dir, *downsampled_cloud); // Save the raw point cloud data
-          //pcd_writer.writeBinary(downsampled_points_dir2, *downsampled_cloud); 
-          pcd_writer.writeBinary(all_points_dir, *pcl_wait_save); // pcl::io::savePCDFileASCII(all_points_dir, *pcl_wait_save);
-          PointCloudXYZRGB().swap(*pcl_wait_save);    //清空缓存
-        }
-        else
-        {
-          pcd_writer.writeBinary(all_points_dir, *pcl_wait_save_intensity);
-          PointCloudXYZI().swap(*pcl_wait_save_intensity);
-        }        
-        scan_wait_num = 0;
-      }
-    }
+    ++pcd_scan_wait_num;
+    // ponytail: flush complete frames, so peak cache can exceed the threshold
+    // by one frame (or grow after failed writes). A streaming writer is needed
+    // for a strict byte-level cap.
+    savePCD(false);
   }
 
   if (save_log_en)
@@ -4160,7 +4263,6 @@ void LIVMapper::publish_odometry(const ros::Publisher &pubOdomAftMapped)
   transform.setRotation(q);
   br.sendTransform( tf::StampedTransform(transform, odomAftMapped.header.stamp, "camera_init", "aft_mapped") );
   pubOdomAftMapped.publish(odomAftMapped);
-  sendUdpPose(out_pos);
 }
 
 void LIVMapper::publish_mavros(const ros::Publisher &mavros_pose_publisher)

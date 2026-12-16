@@ -1,0 +1,15 @@
+# 2026-11-26 user-provided ROS mono pinhole calibration; raw 1280x1024 images.
+# Use K + D, not rectified P. vikit loads d0..d3; k3/d4 is zero.
+cam_model: Pinhole
+cam_width: 1280
+cam_height: 1024
+scale: 1.0
+cam_fx: 1301.9380722576748
+cam_fy: 1302.477189355128
+cam_cx: 619.6501355135022
+cam_cy: 492.48395979054516
+cam_d0: -0.07103768057261839
+cam_d1: 0.12304498329957955
+cam_d2: -0.0006149644114044816
+cam_d3: 0.0005570708588760174
+cam_d4: 0.0

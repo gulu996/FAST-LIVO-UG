@@ -1,0 +1,166 @@
+# High-accuracy NTU-VIRAL configuration aligned with official
+# hku-mars/FAST-LIVO2/config/NTU_VIRAL.yaml (Ouster OS1-16 + 400Hz IMU + mono camera).
+# Note: filter_size_surf=0.1 with map_sliding_en=false runs at ~8.5 Hz on CPU in
+# later segments; for strict 100% full-sequence offline evaluation use -r 0.75 or
+# increase filter_size_surf for strict 1.0x real-time headroom.
+
+common:
+  img_topic: "/left/image_raw"
+  lid_topic: "/os1_cloud_node1/points"
+  imu_topic: "/imu/imu"
+  img_en: 1
+  lidar_en: 1
+  ros_driver_bug_fix: false
+  sub_lidar_queue_size: 2000
+  sub_imu_queue_size: 100000
+  sub_img_queue_size: 2000
+  max_lidar_buffer_size: 2000
+  max_imu_buffer_size: 100000
+  max_img_buffer_size: 2000
+  max_prop_imu_buffer_size: 100000
+
+startup:
+  wait_for_sensor_publishers: true
+  imu_warmup_min_samples: 30
+  imu_warmup_min_duration_s: 0.15
+  require_lidar_frame: true
+  require_image_buffer: true
+
+deterministic_debug:
+  force_single_thread: false
+  imu_accept_out_of_order_en: true
+  imu_buffer_sort_en: true
+  prop_imu_buffer_sort_en: true
+  image_buffer_sort_en: true
+  sync_wait_for_image_lookahead_en: true
+
+extrin_calib:
+  extrinsic_T: [-0.050, 0.000, 0.055]
+  extrinsic_R: [1.0, 0.0, 0.0,
+                0.0, 1.0, 0.0,
+                0.0, 0.0, 1.0]
+  Rcl: [ 0.0218308,  0.99976,   -0.00201407,
+        -0.0131205,  0.00230088, 0.999911,
+         0.999676,  -0.0218025,  0.0131676]
+  Pcl: [0.122993, 0.0398643, -0.0577101]
+
+time_offset:
+  lidar_time_offset: -0.1
+  imu_time_offset: 0.0
+  img_time_offset: 0.0
+  exposure_time_init: 0.0
+
+preprocess:
+  point_filter_num: 3
+  filter_size_surf: 0.1
+  lidar_type: 3 # Ouster OS1-16
+  scan_line: 16
+  blind: 1.0
+  feature_extract_enabled: false
+
+vio:
+  max_iterations: 5
+  outlier_threshold: 1000.0
+  img_point_cov: 100.0
+  patch_size: 8
+  patch_pyrimid_level: 3
+  normal_en: true
+  raycast_en: false
+  inverse_composition_en: false
+  exposure_estimate_en: true
+  inv_expo_cov: 0.1
+  visual_update_guard_en: true
+  ncc_threshold: 0.40
+  visual_adaptive_covariance_shadow_en: false
+  visual_adaptive_covariance_relaxed_en: false
+  visual_reference_refresh_en: false
+
+imu:
+  imu_en: true
+  imu_int_frame: 30
+  acc_cov: 0.5
+  gyr_cov: 0.3
+  # Note: LIVMapper.cpp currently fixes gyro/acc bias random-walk cov to 0.0001
+  # (matching upstream FAST-LIVO2 NTU_VIRAL.yaml); listed here for documentation.
+  b_acc_cov: 0.0001
+  b_gyr_cov: 0.0001
+
+lio:
+  max_iterations: 5
+  map_update_stride: 1
+  dept_err: 0.02
+  beam_err: 0.01
+  min_eigen_value: 0.0025
+  voxel_size: 0.5
+  max_layer: 2
+  max_points_num: 50
+  layer_init_num: [5, 5, 5, 5, 5]
+  reject_hold_frames: 5
+
+lio_degeneracy:
+  enable_observability_diagnostics: true
+  enable_state_intervention: false
+  use_conditional_translation_information: true
+  rotation_regularization: 1.0e-6
+  min_effective_features: 50
+  min_translation_eigenvalue: 0.0
+  max_translation_condition_number: 1000.0
+  min_translation_eigenvalue_ratio: 0.02
+  enter_consecutive_frames: 3
+  exit_consecutive_frames: 8
+
+lio_direction_guard:
+  mode: "auto"
+  min_predicted_speed_mps: 0.30
+  min_velocity_weak_direction_cos: 0.70
+  max_opposite_correction_m: 0.03
+  max_opposite_velocity_correction_mps: 0.03
+  enter_consecutive_frames: 2
+  exit_consecutive_frames: 5
+
+lio_map_guard:
+  mode: "auto"
+  freeze_on_degeneracy: true
+  freeze_on_direction_reject: true
+  severe_translation_eigenvalue_ratio: 0.005
+  recovery_consecutive_frames: 8
+  maximum_freeze_frames: 300
+
+local_map:
+  map_sliding_en: false
+  half_map_size: 100
+  sliding_thresh: 8.0
+  long_term_visual_map_en: false
+
+uav:
+  imu_rate_odom: false
+  gravity_align_en: true
+
+publish:
+  dense_map_en: false
+  pub_effect_point_en: false
+  pub_plane_en: false
+  pub_scan_num: 20
+  publish_img_stride: 20
+  blind_rgb_points: 0.0
+
+evo:
+  pose_output_en: false
+
+pcd_save:
+  save_log_en: false
+  pcd_save_en: false
+  global_map_pub: false
+  colmap_output_en: false
+  filter_size_pcd: 0.15
+  interval: -1
+
+diagnostics:
+  event_interval_frames: 200
+  runtime_memory_monitor_en: false
+  console_interval_frames: 500
+  csv_flush_interval_rows: 500
+
+debug:
+  print_console_timing_en: false
+  print_console_timing_stride: 100

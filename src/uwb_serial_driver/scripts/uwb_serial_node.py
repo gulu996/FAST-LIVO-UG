@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import errno
 import os
+import select
 import threading
 import time
 
@@ -11,13 +12,20 @@ from sensor_time_bridge.imu_anchor import (
 )
 from sensor_time_msgs.msg import RawSerialFrame
 from sensor_time_msgs.srv import HostMonotonicToLocal
-from uwb_serial_driver.exclusive_serial import DEFAULT_DTR, DEFAULT_RTS, open_locked
+from uwb_serial_driver.exclusive_serial import (
+    DEFAULT_DTR, DEFAULT_RTS, open_locked, require_unoccupied, serial_settings,
+)
 from uwb_serial_driver.msg import UwbRange, UwbRangeArray, UwbStatus
 from uwb_serial_driver.parser import (
     DistanceRoundAssembler,
     RangeFilter,
     UwbParser,
 )
+from uwb_serial_driver.tim5_mapping import capture_receive
+from uwb_serial_driver.uwb3 import Uwb3Record
+from uwb_serial_driver.uwb3_realtime import Uwb3Stream
+from uwb_serial_driver.uwb3_journal import Uwb3Journal
+from uwb_serial_driver.uwb3_ros import chunk_message, range_message
 
 
 def ros_time_from_ns(stamp_ns):
@@ -90,6 +98,27 @@ class UwbSerialNode:
             min_range_m=float(rospy.get_param("~min_range_m", 0.05)),
             max_range_m=float(rospy.get_param("~max_range_m", 250.0)),
         )
+        self.uwb3_stream = None
+        self.uwb3_journal = None
+        self.uwb3_stop_reason = ""
+        self.uwb3_last_result = None
+        self.chunk_id = 0
+        self.uwb3_duration_s = float(rospy.get_param("~uwb3_duration_s", 600.0))
+        self.uwb3_first_receive_ns = None
+        if self.parser_mode == "uwb3":
+            if (self.source != "serial" or self.baud != 115200 or not self.dtr or self.rts
+                    or self.timestamp_mode != "livox_imu_anchor" or self.time_offset_ns != 0
+                    or rospy.get_param("/use_sim_time", False)):
+                raise ValueError("uwb3 requires real serial 115200 DTR=True RTS=False, "
+                                 "livox_imu_anchor, zero legacy offset and real ROS time")
+            for key in rospy.get_param_names():
+                if key.endswith("/uwb_factor_backend_en") and rospy.get_param(key):
+                    raise ValueError("UWB3 validation requires all UWB factor switches off: " + key)
+            directory = rospy.get_param("~uwb3_run_dir", "")
+            if not directory or self.uwb3_duration_s <= 0:
+                raise ValueError("uwb3 requires an audit directory and positive capture duration")
+            self.uwb3_stream = Uwb3Stream(self.imu_anchor_reader, parser=self.parser)
+            self.uwb3_journal = Uwb3Journal(directory)
         self.round_assembler = None
         if self.parser_mode == "distance_round5":
             self.round_assembler = DistanceRoundAssembler(
@@ -150,13 +179,15 @@ class UwbSerialNode:
 
     def shutdown(self):
         self.stop_event.set()
-        if self.worker.is_alive():
+        if self.worker.is_alive() and threading.current_thread() is not self.worker:
             self.worker.join(timeout=2.0)
         if self.imu_anchor_reader is not None:
             self.imu_anchor_reader.close()
         for stream in (self.raw_log, self.parsed_log):
             if stream:
                 stream.close()
+        if self.uwb3_journal is not None:
+            self.uwb3_journal.close(self.uwb3_stop_reason, self.uwb3_stream.framer)
 
     def _host_local(self, host_monotonic_ns):
         try:
@@ -242,6 +273,8 @@ class UwbSerialNode:
             self._run_file()
         elif self.source == "serial":
             self._run_serial()
+            if self.uwb3_stream is not None:
+                rospy.signal_shutdown(self.uwb3_stop_reason or "UWB3 capture stopped")
         else:
             rospy.logfatal("UWB source must be serial or file")
             rospy.signal_shutdown("invalid UWB source")
@@ -288,6 +321,9 @@ class UwbSerialNode:
         while not self.stop_event.is_set() and not rospy.is_shutdown():
             fd = -1
             try:
+                if self.uwb3_stream is not None:
+                    require_unoccupied(self.port)
+                    self.uwb3_stream.reset_connection()
                 fd = open_locked(self.port, self.baud, self.dtr, self.rts)
                 self.serial_open = True
                 self.reconnect_count += 1
@@ -298,14 +334,44 @@ class UwbSerialNode:
                     self.dtr,
                     self.rts,
                 )
+                if self.uwb3_journal is not None:
+                    Uwb3Journal.write(self.uwb3_journal.events,
+                                      {"serial_settings": serial_settings(fd),
+                                       "device": os.path.realpath(self.port)})
+                opened_ns = last_data_ns = time.monotonic_ns()
                 while not self.stop_event.is_set() and not rospy.is_shutdown():
+                    # Wake on data rather than quantizing receive times to a
+                    # 5 ms poll. Timeout keeps disconnect/stop checks bounded.
+                    if self.uwb3_stream is not None:
+                        select.select([fd], [], [], 0.1)
                     try:
                         chunk = os.read(fd, 512)
+                        # MUST precede parsing, logs and ROS publication.
+                        receive = capture_receive(self.chunk_id + 1,
+                                                  lambda: rospy.Time.now().to_nsec())
                     except BlockingIOError:
                         chunk = b""
                     if not chunk:
+                        if self.uwb3_stream is not None:
+                            now_ns = time.monotonic_ns()
+                            if (now_ns - last_data_ns > 3_000_000_000 or
+                                    (self.uwb3_stream.identity is None and
+                                     now_ns - opened_ns > 15_000_000_000)):
+                                raise OSError("UWB3 no data or TAG0 INFO identity timeout")
                         self._expire_protocol_round()
                         self.stop_event.wait(0.005)
+                        continue
+                    if self.uwb3_stream is not None:
+                        self.chunk_id = receive.chunk_id
+                        last_data_ns = receive.monotonic_ns
+                        self._handle_uwb3_chunk(chunk, receive)
+                        if self.uwb3_stream.fatal_reason:
+                            raise ValueError(self.uwb3_stream.fatal_reason)
+                        if self.uwb3_stream.identity is None and last_data_ns - opened_ns > 15_000_000_000:
+                            raise ValueError("TAG0 UWB3INFO not received; no reset/control-line toggling attempted")
+                        if last_data_ns - self.uwb3_first_receive_ns >= self.uwb3_duration_s * 1e9:
+                            self.uwb3_stop_reason = "capture_duration_complete"
+                            self.stop_event.set()
                         continue
                     for byte in chunk:
                         if byte in (10, 13):
@@ -320,6 +386,7 @@ class UwbSerialNode:
                             line_buffer.clear()
                             self.parse_error_count += 1
             except BlockingIOError:
+                self.uwb3_stop_reason = "serial_ownership_conflict"
                 rospy.logfatal("UWB serial ownership conflict on %s", self.port)
                 rospy.signal_shutdown("UWB serial ownership conflict")
                 return
@@ -327,11 +394,38 @@ class UwbSerialNode:
                 if isinstance(error, OSError) and error.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                     continue
                 rospy.logerr_throttle(5.0, "UWB serial error on %s: %s", self.port, error)
+                if self.uwb3_stream is not None:
+                    self.uwb3_stop_reason = str(error)
+                    self.stop_event.set()  # Preserve scene; no reconnect/DTR cycling.
             finally:
                 self.serial_open = False
                 if fd >= 0:
                     os.close(fd)
             self.stop_event.wait(1.0)
+        if self.uwb3_journal is not None:
+            self.uwb3_journal.close(self.uwb3_stop_reason, self.uwb3_stream.framer)
+
+    def _handle_uwb3_chunk(self, chunk, receive):
+        if self.uwb3_first_receive_ns is None:
+            self.uwb3_first_receive_ns = receive.monotonic_ns
+        raw = chunk_message(chunk, receive, self.port)
+        self.raw_pub.publish(raw)
+        self.last_raw = raw
+        self.uwb3_journal.record_chunk(chunk, receive)
+        for result in self.uwb3_stream.process_chunk(chunk, receive):
+            self.uwb3_last_result = result
+            self.raw_line_count += 1
+            self.uwb3_journal.record_event(result)
+            event = result.event
+            self.parse_error_count += event.kind == "error"
+            record = event.record
+            if isinstance(record, Uwb3Record) and record.tag_id == 0 and record.anchor_id in (1, 2):
+                self.range_pub.publish(range_message(result))
+                self.parsed_round_count += 1
+                self.round_sequence = record.sequence
+                self.range_reject_count += not event.range_valid
+                self.timestamp_mapping_drop_count += result.state != "RELATIVE_VALID"
+            self._publish_status(raw, result.rejection or result.reason or event.kind)
 
     def _handle_line(self, line, replay, preserved_ns):
         host_monotonic_ns = (
@@ -535,6 +629,12 @@ class UwbSerialNode:
         )
 
     def _time_detail(self):
+        if self.uwb3_stream is not None:
+            result = self.uwb3_last_result
+            return "mapping_state={} reason={} drift_ppm={:.6f} absolute_offset_known=false".format(
+                result.state if result else "ACQUIRING",
+                result.reason if result else "awaiting_TAG0_INFO",
+                (self.uwb3_stream.clock.slope - 1) * 1e6)
         if self.imu_time_mapper is None:
             return "timestamp_mode={}".format(self.timestamp_mode)
         stats = self.imu_time_mapper.stats
@@ -599,6 +699,10 @@ class UwbSerialNode:
         status.header = raw.header
         status.session_id = raw.session_id
         status.writer_epoch = raw.writer_epoch
+        if self.uwb3_stream is not None and self.uwb3_last_result is not None:
+            anchor = self.uwb3_last_result.anchor
+            if anchor is not None:
+                status.session_id = status.writer_epoch = anchor.writer_epoch
         status.serial_open = self.serial_open
         status.round_sequence = self.round_sequence
         status.raw_line_count = self.raw_line_count

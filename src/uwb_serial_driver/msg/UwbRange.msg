@@ -7,6 +7,33 @@ bool valid
 uint8 reject_reason
 string source_format
 
+# UWB3 v1 wire fields; valid above is the parser's distance validity.
+uint8 protocol_version
+uint64 device_segment
+uint32 device_session
+uint32 sequence
+bool crc_valid
+bool device_valid
+string status
+bool time_valid
+bool time_consistent
+uint64 start_us
+uint64 end_us
+uint64 measure_us
+uint64 report_us
+uint32 time_bracket_us
+float64 raw_distance_m
+float64 distance_m
+float64 rx_power_dbm
+float64 fp_power_dbm
+bool quality_valid
+uint32 output_drops
+bool duplicate
+string sequence_state
+int64 sequence_delta
+string rejection_reason
+string[] diagnostics
+
 uint8 ACCEPTED=0
 uint8 INVALID_STATUS=1
 uint8 INVALID_RAW_RANGE=2

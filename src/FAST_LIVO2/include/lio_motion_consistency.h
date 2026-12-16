@@ -12,6 +12,37 @@
 namespace fast_livo
 {
 
+// A one-shot slip can be lateral or forward. Require both a physical
+// displacement floor and a three-sigma excursion along the proposed correction.
+inline bool lioWeakMotionOutlier(const Eigen::Vector3d &correction,
+                                 const Eigen::Matrix3d &prior, double floor)
+{
+  const double magnitude = correction.norm();
+  if (magnitude <= floor || magnitude <= 1e-12) return false;
+  const Eigen::Vector3d axis = correction / magnitude;
+  const double variance = axis.dot(prior * axis);
+  return variance >= 0.0 && magnitude * magnitude > 9.0 * variance;
+}
+
+using LioStateMatrix = Eigen::Matrix<double, 19, 19>;
+
+inline LioStateMatrix lioRetainedPriorAxes(const Eigen::Matrix3d &weak)
+{
+  LioStateMatrix removed = LioStateMatrix::Zero();
+  removed.block<3, 3>(3, 3) = weak;
+  removed.block<3, 3>(7, 7) = weak;
+  return removed;
+}
+
+// Joseph form for K' = (I-W)K, with K the optimal gain. Restoring just
+// the diagonal would lose position/velocity cross-covariance.
+inline LioStateMatrix lioGuardedPosterior(const LioStateMatrix &prior,
+                                         const LioStateMatrix &posterior,
+                                         const LioStateMatrix &removed)
+{
+  return posterior + removed * (prior - posterior) * removed.transpose();
+}
+
 inline double motionDiagnosticNaN()
 {
   return std::numeric_limits<double>::quiet_NaN();
@@ -428,16 +459,24 @@ inline LioMotionConsistencyMetrics analyzeMotionConsistency(
     const Eigen::Matrix<double, 19, 1> &delta_state,
     const Eigen::Matrix<double, 19, 19> &prior_covariance,
     const Eigen::Matrix<double, 19, 19> &posterior_covariance,
-    const Eigen::Matrix<double, 19, 6> &normal_rhs_gain,
-    const Eigen::Matrix<double, 19, 6> &equivalent_update_operator,
+    const Eigen::Matrix<double, 19, 6> &raw_gain,
+    const Eigen::Matrix<double, 19, 6> &raw_operator,
     const Eigen::Matrix<double, 6, 6> &pose_information,
     const Eigen::Matrix<double, 6, 1> &pose_rhs,
     const Eigen::Matrix<double, 19, 1> &iteration_prior_offset,
     double residual_weighted_energy,
     int residual_degrees_of_freedom,
-    double final_step_scale = 1.0)
+    double final_step_scale = 1.0,
+    const LioStateMatrix *removed = nullptr)
 {
   LioMotionConsistencyMetrics result;
+  auto normal_rhs_gain = raw_gain;
+  auto equivalent_update_operator = raw_operator;
+  if (removed)
+  {
+    normal_rhs_gain -= *removed * raw_gain;
+    equivalent_update_operator -= *removed * raw_operator;
+  }
   result.delta_state = delta_state;
   if (!delta_state.allFinite() || !prior_covariance.allFinite() ||
       !posterior_covariance.allFinite() || !normal_rhs_gain.allFinite() ||
@@ -496,9 +535,16 @@ inline LioMotionConsistencyMetrics analyzeMotionConsistency(
       prior_covariance.block<3, 3>(16, 16), delta_state.segment<3>(16));
   result.q_state_prior = normalizedQuadratic(prior_covariance, delta_state);
 
-  const Eigen::Matrix<double, 19, 19> correction_covariance =
+  Eigen::Matrix<double, 19, 19> correction_covariance =
       0.5 * ((prior_covariance - posterior_covariance) +
              (prior_covariance - posterior_covariance).transpose()).eval();
+  // With a reduced gain the correction covariance is A (P-P_opt) A'.
+  // A W = 0, so the guarded posterior gives the same result here.
+  if (removed)
+  {
+    const LioStateMatrix keep = LioStateMatrix::Identity() - *removed;
+    correction_covariance = (keep * correction_covariance * keep.transpose()).eval();
+  }
   result.correction_covariance_asymmetry =
       ((prior_covariance - posterior_covariance) -
        (prior_covariance - posterior_covariance).transpose()).cwiseAbs().maxCoeff();
@@ -529,7 +575,7 @@ inline LioMotionConsistencyMetrics analyzeMotionConsistency(
 
   result.residual_weighted_energy = residual_weighted_energy;
   result.information_explained_energy =
-      pose_rhs.dot(normal_rhs_gain.topRows<6>() * pose_rhs);
+      pose_rhs.dot(raw_gain.topRows<6>() * pose_rhs);
   result.linearized_nis =
       residual_weighted_energy - result.information_explained_energy;
   const double nis_tolerance = 1e-9 * std::max(1.0, residual_weighted_energy);

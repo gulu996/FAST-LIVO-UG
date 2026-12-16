@@ -8,6 +8,37 @@ time host_receive_stamp
 uint64 host_receive_monotonic_ns
 UwbRange[] ranges
 
+# UWB3 arrays contain exactly one attempt, including failures.
+string protocol
+string mapping_state
+string mapping_source
+string mapping_reject_reason
+bool absolute_offset_known
+# UINT64_MAX timestamp_uncertainty_ns means unknown absolute uncertainty.
+uint64 relative_uncertainty_ns
+uint64 chunk_id
+uint32 line_end_offset
+uint64 receive_snapshot_span_ns
+uint64 host_receive_monotonic_raw_ns
+uint64 host_measure_monotonic_raw_ns
+uint64 host_measure_monotonic_ns
+uint64 anchor_imu_stamp_ns
+uint64 anchor_host_monotonic_ns
+uint64 anchor_update_monotonic_ns
+uint64 anchor_epoch
+uint64 anchor_sequence
+uint64 anchor_uncertainty_ns
+float64 clock_slope
+float64 clock_drift_ppm
+int64 report_residual_ns
+int64 apparent_age_ns
+
+uint8 TIM5_RELATIVE_LIVOX=6
+string ACQUIRING=ACQUIRING
+string RELATIVE_VALID=RELATIVE_VALID
+string FUSION_VALID=FUSION_VALID
+string MAPPING_INVALID=INVALID
+
 uint8 INVALID=0
 uint8 HOST_RECEIVE_LOCAL=1
 uint8 DEVICE_TIME_MAPPED_LOCAL=2

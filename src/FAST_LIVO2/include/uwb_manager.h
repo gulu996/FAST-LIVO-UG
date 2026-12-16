@@ -6,6 +6,10 @@ This file is part of FAST-LIVO2: Fast, Direct LiDAR-Inertial-Visual Odometry.
 #define UWB_MANAGER_H
 
 #include "common_lib.h"
+#include "uwb_ingress.h"
+#include <std_msgs/String.h>
+#include <chrono>
+#include <set>
 #include <uwb_serial_driver/UwbRangeArray.h>
 
 #include <atomic>
@@ -36,7 +40,11 @@ struct UwbRangeMeasurement
   std::string source_format = "unknown";
   double stamp = 0.0;
   double time_diff_s = 0.0;
+  std::chrono::steady_clock::time_point arrival_steady = std::chrono::steady_clock::now();
+  double host_arrival_ros = 0.0;
   std::string raw_line;
+  // Preserve the complete original transport, including time uncertainty.
+  std::shared_ptr<uwb_serial_driver::UwbRangeArray> external_message;
 };
 
 bool correctUwbRangeValue(double, double, double &, UwbRejectReason &);
@@ -70,7 +78,12 @@ public:
     return measurement_queue_.size();
   }
   void forwardMeasurementsAt(double current_lidar_stamp, double lidar_start_stamp);
+  std::string diagnosticsJson() const;
 private:
+  friend struct UwbManagerSelfTestAccess;
+  void accountLocked(const std::string &, const UwbRangeMeasurement &);
+  void enqueueLocked(const UwbRangeMeasurement &);
+  void diagnosticsTick(const ros::WallTimerEvent &);
   bool loadParameters(ros::NodeHandle &nh);
   bool openSerial();
   bool configureSerial();
@@ -91,6 +104,19 @@ private:
                          const std::string &level, const std::string &message);
   void emitUwbLine(double, const std::string &, const std::string &, bool, bool);
   bool correctUwbRange(int, double, double &, double &, UwbRejectReason &) const;
+  bool allow_simulated_ = false;
+  // Optional holdback in latest-raw sensor time; zero preserves legacy latency.
+  double reorder_hold_s_ = 0.0;
+  double queue_wait_timeout_s_ = 1.0;
+  double latest_raw_stamp_ = 0.0;
+  std::map<std::string, uint64_t> transport_counts_;
+  size_t in_flight_ = 0, maximum_pending_ = 0;
+  std::set<uwb_ingress::EventKey> seen_external_;
+  std::deque<uwb_ingress::EventKey> seen_external_order_;
+  std::ofstream transport_audit_;
+  std::string transport_summary_path_;
+  ros::Publisher diagnostics_publisher_;
+  ros::WallTimer diagnostics_timer_;
   bool en_ = false;
   std::string input_mode_ = "internal";
   std::string input_source_ = "serial";

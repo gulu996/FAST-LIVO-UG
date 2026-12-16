@@ -508,6 +508,35 @@ void checkWarpSamplingGuards()
   std::cout << "warp sampling: finite results, non-finite guards and bilinear footprint checks passed\n";
 }
 
+void checkVisualInnovation()
+{
+  vk::PinholeCamera camera(800, 600, 1.0, 450, 450, 400, 300);
+  StatesGroup prior;
+  VisualPoint point(V3D(0, 0, 2));
+  VIOManager vio;
+  vio.cam = &camera;
+  vio.Rci.setIdentity();
+  vio.Pci.setZero();
+  vio.Pcw.setZero();
+  vio.patch_size_half = 4;
+  vio.total_points = 3;
+  vio.visual_submap = new SubSparseMap;
+  vio.visual_submap->voxel_points.assign(3, &point);
+  vio.visual_submap->search_levels.assign(3, 0);
+  vio.visual_submap->ncc_scores = {0.1, 0.0, 0.8};
+  vio.Rcw = Eigen::AngleAxisd(0.015, V3D::UnitY()).toRotationMatrix();
+  require(vio.unsupportedVisualInnovation(prior), "weak patches lost predicted support");
+  vio.visual_submap->search_levels[0] = 1;
+  require(!vio.unsupportedVisualInnovation(prior), "ignored search scale");
+  vio.visual_submap->search_levels[0] = 0;
+  vio.visual_submap->ncc_scores[0] = 0.8;
+  require(!vio.unsupportedVisualInnovation(prior), "rejected correlated majority");
+  vio.visual_submap->ncc_scores[0] = 0.1;
+  vio.Rcw.setIdentity();
+  vio.Pcw.x() = 0.005;
+  require(!vio.unsupportedVisualInnovation(prior), "rejected small correction");
+}
+
 void check(bool inverse)
 {
   cv::Mat image(64, 64, CV_8UC1);
@@ -824,6 +853,7 @@ int main(int argc, char **argv)
       return 0;
     }
     setStateSnapForDeterminismEnabled(false);
+    checkVisualInnovation();
     checkProjectionJacobian();
     checkPhotometricModel();
     checkReferencePatchScores();

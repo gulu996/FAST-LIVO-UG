@@ -1,0 +1,21 @@
+<launch>
+  <!-- Set start_livo:=false when replaying existing raw LIVO odometry. -->
+  <arg name="start_livo" default="true"/>
+  <arg name="config" default="$(find fast_livo)/config/uwb3d_standalone.yaml"/>
+  <arg name="adaptive" default=""/>
+  <arg name="save_path" default=""/>
+  <group if="$(arg start_livo)">
+    <rosparam command="load" file="$(find fast_livo)/config/mid360.yaml"/>
+    <param name="common/img_en" type="int" value="1"/>
+    <node pkg="fast_livo" type="fastlivo_mapping" name="laserMapping" output="screen">
+      <param name="save_path" type="string" value="$(arg save_path)"/>
+      <param name="use_gnss_fusion_enable" value="false"/>
+      <rosparam file="$(find fast_livo)/config/camera_pinhole_mid360.yaml"/>
+    </node>
+  </group>
+  <rosparam command="load" file="$(arg config)"/>
+  <param unless="$(eval arg('adaptive') == '')" name="rtk_backend/uwb_adaptive_noise_en" type="bool" value="$(arg adaptive)"/>
+  <node pkg="fast_livo" type="rtk_fixed_lag_backend_node" name="rtk_fixed_lag_backend" output="screen">
+    <param name="use_gnss_fusion_enable" value="false"/>
+  </node>
+</launch>

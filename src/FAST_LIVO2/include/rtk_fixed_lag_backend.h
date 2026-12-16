@@ -1,5 +1,7 @@
 #pragma once
 
+#include "uwb_alignment.h"
+#include <diagnostic_msgs/DiagnosticArray.h>
 #include <fast_livo/GnssStatus.h>
 #include <fast_livo/RtkBackendStatus.h>
 #include <geometry_msgs/TransformStamped.h>
@@ -11,6 +13,9 @@
 #include <ros/ros.h>
 #include <tf/transform_broadcaster.h>
 #include <uwb_serial_driver/UwbRangeArray.h>
+#include "uwb3_contract.h"
+#include "uwb_ingress.h"
+#include "localization_quality.h"
 
 #include <cstdint>
 #include <deque>
@@ -148,7 +153,17 @@ struct BackendConfig {
   bool raw_odom_gravity_aligned = false;
   double uwb_initial_prior_translation_sigma_m = 0.001;
   double uwb_initial_prior_rotation_sigma_rad = 0.001;
+  bool uwb_allow_simulated = false;
   bool uwb_factor_backend_en = false;
+  bool uwb_diagnostics_en = false;
+  bool uwb_align = false;
+  int uwb_alignment_min_samples = 120;
+  double uwb_alignment_min_span_m = 8.0;
+  double uwb_alignment_max_median_m = 0.20;
+  double uwb_ramp_s = 5.0;
+  bool uwb_adaptive_noise_en = false;
+  double uwb_healthy_sigma_scale = 4.0;
+  double uwb_livo_sigma_per_lag_m = 0.05;
   std::string uwb_range_topic = "/uwb/backend_ranges";
   double uwb_time_offset_s = 0.0;
   double uwb_range_sigma_m = 0.10;
@@ -233,6 +248,7 @@ class RtkFixedLagBackend {
     double corrected_range_m = 0.0;
     std::uint64_t measurement_uid = 0;
     std::string source_format;
+    uwb_serial_driver::UwbRangeArray transport;
   };
 
   struct Keyframe {
@@ -265,6 +281,8 @@ class RtkFixedLagBackend {
   void setupRos(ros::NodeHandle &nh);
   void initializeResultFiles();
   void closeResultFiles();
+  void lioDiagnosticsCallback(const diagnostic_msgs::DiagnosticArrayConstPtr &message);
+  bool lioDegradedAt(const ros::Time &stamp) const;
   void rawOdomCallback(const nav_msgs::OdometryConstPtr &message);
   void gnssOdomCallback(const nav_msgs::OdometryConstPtr &message);
   void gnssStatusCallback(const fast_livo::GnssStatusConstPtr &message);
@@ -319,6 +337,10 @@ class RtkFixedLagBackend {
                      const Keyframe &keyframe);
   void insertPendingUwb(const UwbMeasurement &measurement);
   void processPendingUwb();
+  void collectUwbAlignment(const UwbMeasurement &measurement);
+  bool alignmentReady() const {
+    return alignment_.valid && (!config_.uwb_align || uwb_alignment_.locked_at >= 0);
+  }
   bool addUwbFactor(const UwbMeasurement &measurement,
                     const Keyframe &keyframe);
   bool updateSmoother(const gtsam::NonlinearFactorGraph &factors,
@@ -344,9 +366,10 @@ class RtkFixedLagBackend {
   std::int64_t gnssConservationDelta() const;
   std::uint64_t gnssSilentDropCount() const;
   void publishStatus();
+  void publishLocalizationQuality();
 
   void queueRawPose(const RawOdomSample &sample);
-  void queueOptimizedOnlinePose(const Keyframe &keyframe);
+  void publishOnlinePose(const ros::Time &stamp, const gtsam::Pose3 &pose);
   void queueFinalPose(const ArchiveRecord &record);
   void queueGnssPosition(const GnssMeasurement &measurement);
   void queueUwbMeasurement(const UwbMeasurement &measurement,
@@ -355,7 +378,7 @@ class RtkFixedLagBackend {
                            double predicted_range_m, double residual_m,
                            double nis, double robust_weight,
                            double association_dt_s,
-                           std::int64_t associated_key);
+                           std::int64_t associated_key, double sigma_m = 0.0);
   void queueStatusCsv();
   void queueTextEvent(const std::string &event,
                       const std::string &detail = std::string());
@@ -374,6 +397,9 @@ class RtkFixedLagBackend {
 
   BackendConfig config_;
   ros::Subscriber raw_odom_subscriber_;
+  ros::Subscriber lio_diagnostics_subscriber_;
+  std::map<ros::Time, bool> lio_health_;
+  std::uint64_t uwb_lio_degraded_factors_ = 0;
   ros::Subscriber gnss_odom_subscriber_;
   ros::Subscriber gnss_status_subscriber_;
   ros::Subscriber uwb_range_subscriber_;
@@ -381,6 +407,11 @@ class RtkFixedLagBackend {
   ros::Publisher optimized_path_publisher_;
   ros::Publisher map_to_odom_publisher_;
   ros::Publisher status_publisher_;
+  ros::Publisher quality_publisher_;
+  LocalizationQuality quality_;
+  ros::WallTime quality_last_raw_arrival_;
+  std::uint64_t quality_graph_epoch_ = 0;
+  std::string quality_last_report_;
   ros::Timer status_timer_;
   ros::Timer flush_timer_;
   std::unique_ptr<tf::TransformBroadcaster> tf_broadcaster_;
@@ -463,6 +494,10 @@ class RtkFixedLagBackend {
     std::deque<double> accepted_abs_residuals;
   };
   bool gnss_factor_enabled_ = true;
+  UwbAlignment uwb_alignment_;
+  ros::Time last_calibration_stamp_;
+  std::uint64_t uwb_calibration_count_ = 0;
+  UwbResidualWindow uwb_residuals_;
   std::uint64_t uwb_received_ = 0;
   std::uint64_t uwb_parsed_ = 0;
   std::uint64_t uwb_accepted_ = 0;
@@ -474,7 +509,10 @@ class RtkFixedLagBackend {
   std::uint64_t uwb_association_rejected_ = 0;
   std::uint64_t uwb_range_rejected_ = 0;
   std::uint64_t uwb_residual_rejected_ = 0;
-  std::map<int, std::int64_t> last_enqueued_uwb_stamp_ns_;
+  std::set<uwb_ingress::EventKey> seen_generic_uwb_events_;
+  std::deque<uwb_ingress::EventKey> generic_uwb_event_order_;
+  std::set<uwb3_contract::EventKey> seen_uwb3_events_;
+  std::deque<uwb3_contract::EventKey> uwb3_event_order_;
   std::map<int, std::int64_t> last_added_uwb_stamp_ns_;
   std::map<int, UwbAnchorStatistics> uwb_anchor_statistics_;
   double last_uwb_association_dt_s_ = 0.0;

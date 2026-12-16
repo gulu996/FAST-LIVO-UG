@@ -18,6 +18,158 @@
 namespace fast_livo_backend {
 
 struct RtkFixedLagBackendSelfTestAccess {
+  static bool captureOnlyAdmission() {
+    RtkFixedLagBackend b;
+    b.config_.enable=false; b.config_.save_results=false; b.config_.save_text_log=false;
+    b.config_.uwb_factor_backend_en=true;
+    auto m=boost::make_shared<uwb_serial_driver::UwbRangeArray>();
+    m->protocol="H743_FRAME7_V2_CAPTURE_ONLY"; m->header.stamp=ros::Time(10,0);
+    m->timestamp_source=m->HOST_RECEIVE_LOCAL;
+    m->timestamp_uncertainty_ns=std::numeric_limits<uint64_t>::max();
+    m->mapping_state="RECEIVE_TIME_MAPPED";
+    uwb_serial_driver::UwbRange r; r.source_format="FRAME7_V2";
+    r.anchor_id=1; r.valid=true; r.raw_range_m=r.corrected_range_m=3.; m->ranges={r};
+    auto rejected = [&](const std::string& reason) {
+      b.uwbRangeCallback(m);
+      return b.last_reject_reason_=="UWB_"+reason && b.pending_uwb_.empty() &&
+             b.uwb_factor_count_==0 && b.uwb_parsed_==0;
+    };
+    if (!rejected("FRAME7_MEASUREMENT_TIME_UNVERIFIED")) return false;
+    m->mapping_state="FUSION_VALID"; m->absolute_offset_known=true;
+    m->timestamp_source=m->TIM5_RELATIVE_LIVOX; m->timestamp_uncertainty_ns=1;
+    m->ranges[0].time_valid=m->ranges[0].time_consistent=true;
+    if (!rejected("FRAME7_MEASUREMENT_TIME_UNVERIFIED")) return false;
+    m->protocol="uwb3";
+    if (!rejected("FRAME7_MEASUREMENT_TIME_UNVERIFIED")) return false;
+    m->protocol="frame7"; m->ranges[0].source_format="uwb3";
+    if (!rejected("FRAME7_MEASUREMENT_TIME_UNVERIFIED")) return false;
+    m->protocol="legacy"; m->ranges[0].source_format="pairs";
+    m->mapping_state="RECEIVE_TIME_MAPPED";
+    if (!rejected("RECEIVE_TIME_ONLY")) return false;
+    m->mapping_state="FUSION_VALID"; m->mapping_source="HOST_ARRIVAL_ONLY";
+    if (!rejected("RECEIVE_TIME_ONLY")) return false;
+    return b.uwb_received_==6 && b.uwb_invalid_rejected_==6 &&
+           b.seen_uwb3_events_.empty() && b.seen_generic_uwb_events_.empty();
+  }
+  static bool genericIngressOrdering() {
+    RtkFixedLagBackend b;b.config_.enable=false;b.config_.save_results=false;b.config_.save_text_log=false;
+    b.config_.uwb_factor_backend_en=true;
+    UwbAnchorConfig a;a.id=1;a.enabled=true;a.position=gtsam::Point3(10,0,0);b.config_.uwb_anchors[1]=a;
+    auto m=boost::make_shared<uwb_serial_driver::UwbRangeArray>();m->protocol="SIMULATED";
+    m->header.stamp=ros::Time(12,0);m->round_sequence=12;
+    uwb_serial_driver::UwbRange r;r.anchor_id=1;r.valid=true;r.raw_range_m=3;m->ranges={r};
+    b.uwbRangeCallback(m);if(b.last_reject_reason_!="UWB_SIMULATED_DISABLED")return false;
+    b.config_.uwb_allow_simulated=true;
+    b.uwbRangeCallback(m);
+    if (b.last_reject_reason_ != "UWB_INVALID" || !b.pending_uwb_.empty()) return false;
+    m->timestamp_source=m->REPLAY_PRESERVED;
+    m->timestamp_uncertainty_ns=1000000;
+    b.uwbRangeCallback(m);
+    m->header.stamp=ros::Time(11,0);m->round_sequence=11;b.uwbRangeCallback(m);
+    if(b.pending_uwb_.size()!=2||b.pending_uwb_.front().aligned_stamp!=ros::Time(11,0))return false;
+    b.uwbRangeCallback(m);if(b.uwb_duplicate_rejected_!=1)return false;
+    // New timestamp with the same event identity is also a duplicate.
+    m->header.stamp=ros::Time(13,0);b.uwbRangeCallback(m);
+    if(b.uwb_duplicate_rejected_!=2||b.pending_uwb_.size()!=2)return false;
+    m->protocol="legacy"; m->timestamp_source=m->HOST_RECEIVE_LOCAL;
+    m->timestamp_uncertainty_ns=1000000; m->ranges[0].source_format="pairs";
+    b.uwbRangeCallback(m);
+    return b.pending_uwb_.size()==3&&b.uwb_factor_count_==0;
+  }
+
+  static bool uwbPendingCapacityBeforeInitialization() {
+    RtkFixedLagBackend backend;
+    backend.config_.save_results = false;
+    backend.config_.save_text_log = false;
+    backend.config_.uwb_factor_backend_en = true;
+    backend.config_.max_active_states = 2;  // Queue limit is 20 per state.
+    for (int i = 1; i <= 45; ++i) {
+      RtkFixedLagBackend::UwbMeasurement measurement;
+      measurement.anchor_id = 1;
+      measurement.aligned_stamp = ros::Time(i, 0);
+      backend.insertPendingUwb(measurement);
+      backend.processPendingUwb();  // Alignment is deliberately not ready.
+      if (backend.pending_uwb_.size() > 40) return false;
+    }
+    return backend.pending_uwb_.size() == 40 &&
+           backend.pending_uwb_.front().aligned_stamp == ros::Time(6, 0) &&
+           backend.uwb_rejected_ == 5 && backend.uwb_factor_count_ == 0;
+  }
+
+  static bool uwb3DiagnosticContract() {
+    RtkFixedLagBackend backend;
+    backend.config_.enable = false;
+    backend.config_.uwb_diagnostics_en = true;
+    backend.config_.uwb_factor_backend_en = false;
+    backend.config_.save_results = true;
+    backend.config_.save_text_log = false;
+    backend.config_.uwb_time_offset_s = 1.14; // Must be ignored for UWB3.
+    auto msg = boost::make_shared<uwb_serial_driver::UwbRangeArray>();
+    msg->protocol = "uwb3";
+    msg->header.stamp = ros::Time(100, 123);
+    msg->mapping_state = "RELATIVE_VALID";
+    msg->timestamp_uncertainty_ns = std::numeric_limits<std::uint64_t>::max();
+    uwb_serial_driver::UwbRange r;
+    r.source_format = "uwb3";
+    r.protocol_version = 1;
+    r.anchor_id = 1;
+    r.device_segment = 88;
+    r.device_session = 123;
+    r.sequence = 10;
+    r.crc_valid = r.device_valid = r.valid = r.time_valid = r.time_consistent = true;
+    r.status = "OK";
+    r.start_us = 100;
+    r.end_us = 104;
+    r.measure_us = 102;
+    r.report_us = 200;
+    r.raw_range_m = r.raw_distance_m = 9.876;
+    r.distance_m = 1.234;
+    r.quality_valid = false;
+    r.rx_power_dbm = r.fp_power_dbm = std::nan("");
+    msg->ranges = {r};
+    backend.uwbRangeCallback(msg);
+    if (backend.last_reject_reason_ != "UWB_TIME_MAPPING_NOT_FUSION_VALID") return false;
+    if (backend.pending_file_batch_.uwb_lines.back().find(
+        "100.000000123,100.000000123,1,9.876000000,0.000000000,1.234000000") != 0) return false;
+    // ROS bool fields are uint8_t: CSV must contain digits, never NUL/SOH bytes.
+    const auto &csv = backend.pending_file_batch_.uwb_lines.back();
+    if (csv.find('\0') != std::string::npos || csv.find('\1') != std::string::npos ||
+        csv.find(",1,1,0,18446744073709551615,") == std::string::npos) return false;
+    backend.uwbRangeCallback(msg);
+    if (backend.last_reject_reason_ != "UWB_DUPLICATE_EVENT") return false;
+    ++msg->ranges[0].sequence; // Same distance, new attempt.
+    backend.uwbRangeCallback(msg);
+    if (backend.last_reject_reason_ != "UWB_TIME_MAPPING_NOT_FUSION_VALID") return false;
+    ++msg->ranges[0].device_session;
+    backend.uwbRangeCallback(msg);
+    if (backend.last_reject_reason_ != "UWB_TIME_MAPPING_NOT_FUSION_VALID") return false;
+    ++msg->ranges[0].device_segment;
+    msg->mapping_state = "FUSION_VALID"; // A synthetic assertion cannot enable the optimizer.
+    msg->absolute_offset_known = true;
+    msg->timestamp_uncertainty_ns = 10000000;
+    msg->timestamp_source = msg->TIM5_RELATIVE_LIVOX;
+    msg->host_measure_monotonic_ns = 100000000;
+    msg->anchor_epoch = 1;
+    backend.uwbRangeCallback(msg);
+    if (backend.last_reject_reason_ != "UWB_UWB_BACKEND_DISABLED") return false;
+    ++msg->ranges[0].sequence;
+    msg->ranges[0].status = "RX_ERROR";
+    backend.uwbRangeCallback(msg);
+    if (!(backend.last_reject_reason_ == "UWB_INVALID_UWB3_RANGE" &&
+           backend.uwb_duplicate_rejected_ == 1 && backend.uwb_invalid_rejected_ == 4 &&
+           backend.pending_uwb_.empty() && backend.uwb_factor_count_ == 0 &&
+           backend.active_uwb_factors_ == 0)) return false;
+    // A complete UWB3 contract still enters the original backend queue. This
+    // tests software admission, not physical hardware synchronization.
+    backend.config_.uwb_factor_backend_en = true;
+    UwbAnchorConfig a; a.id=1; a.enabled=true; a.position=gtsam::Point3(10,0,0);
+    backend.config_.uwb_anchors[1]=a;
+    ++msg->ranges[0].sequence; msg->ranges[0].status="OK";
+    backend.uwbRangeCallback(msg);
+    return backend.pending_uwb_.size()==1 && backend.uwb_parsed_==1 &&
+           backend.pending_uwb_.front().aligned_stamp==msg->header.stamp &&
+           backend.pending_uwb_.front().corrected_range_m==1.234;
+  }
   struct GnssWeightResult {
     double fixed_quality_scale = 0.0;
     double fixed_satellite_scale = 0.0;
@@ -79,6 +231,147 @@ struct RtkFixedLagBackendSelfTestAccess {
     std::uint64_t processable_silent_drop_count = 0;
     std::string last_reject_reason;
   };
+
+  static void runStandaloneUwb() {
+    auto check = [](bool ok, const char *message) {
+      if (!ok) throw std::runtime_error(message);
+    };
+    RtkFixedLagBackend b;
+    b.config_.enable = false;  // Suppress ROS I/O in the in-process graph.
+    b.config_.save_results = b.config_.save_text_log = false;
+    b.config_.uwb_factor_backend_en = b.config_.uwb_align = true;
+    b.config_.uwb_adaptive_noise_en = true;
+    b.config_.raw_odom_gravity_aligned = true;
+    b.config_.uwb_tag_lever_arm_body_m = {0.3, 0.1, 0.0};
+    b.config_.uwb_alignment_min_samples = 60;
+    b.config_.uwb_alignment_min_span_m = 4;
+    b.gnss_factor_enabled_ = false;
+    b.alignment_.valid = true;
+    const gtsam::Point3 anchors[] = {{0,0,1}, {8,0,1}, {3,6,1}};
+    const auto rotation = gtsam::Rot3::Rz(1.3);
+    const gtsam::Point3 offset(2,-3,1);
+    for (int i = 0; i < 3; ++i)
+      b.config_.uwb_anchors[i] = {i, true, anchors[i], 0.1};
+    b.validateParameters();
+
+    auto report = [&](double t, std::string key, std::string value) {
+      auto d = boost::make_shared<diagnostic_msgs::DiagnosticArray>();
+      d->header.stamp.fromSec(t);
+      d->status.resize(1);
+      auto &status = d->status.front();
+      status.name = "fast_livo/lio_degeneracy";
+      status.values.resize(1);
+      status.values[0].key = key;
+      status.values[0].value = value;
+      b.lioDiagnosticsCallback(d);
+    };
+    check(!b.lioDegradedAt(ros::Time(1,0)), "missing diagnostics boosted UWB");
+    report(3, "map_frozen", "0");
+    report(2, "map_frozen", "1");
+    report(2.1, "map_frozen", "invalid");
+    check(!b.lioDegradedAt(ros::Time(1,0)) && b.lioDegradedAt(ros::Time(2,200000000)) &&
+          !b.lioDegradedAt(ros::Time(2,600000000)) && !b.lioDegradedAt(ros::Time(3,0)),
+          "diagnostic causality or expiry");
+    report(4, "lio_hold_active", "1");
+    report(4.1, "lio_hold_active", "0");
+    check(b.lioDegradedAt(ros::Time(4,0)) && !b.lioDegradedAt(ros::Time(4,100000000)),
+          "hold entry or recovery");
+    report(5, "visual_innovation_rejected", "1");
+    check(!b.lioDegradedAt(ros::Time(5,0)),
+          "visual rollback alone must not force nominal UWB weight when LIO is healthy");
+    {
+      diagnostic_msgs::DiagnosticArrayPtr d(new diagnostic_msgs::DiagnosticArray);
+      d->header.stamp.fromSec(5.2);
+      d->status.resize(1);
+      d->status[0].name = "fast_livo/lio_degeneracy";
+      d->status[0].values.resize(2);
+      d->status[0].values[0].key = "visual_innovation_rejected";
+      d->status[0].values[0].value = "1";
+      d->status[0].values[1].key = "is_degenerate";
+      d->status[0].values[1].value = "1";
+      b.lioDiagnosticsCallback(d);
+      check(b.lioDegradedAt(ros::Time(5,200000000)),
+            "visual rollback paired with true LIO degradation must still boost UWB");
+      diagnostic_msgs::DiagnosticArrayPtr d2(new diagnostic_msgs::DiagnosticArray);
+      d2->header.stamp.fromSec(5.3);
+      d2->status.resize(1);
+      d2->status[0].name = "fast_livo/lio_degeneracy";
+      d2->status[0].values.resize(2);
+      d2->status[0].values[0].key = "visual_innovation_rejected";
+      d2->status[0].values[0].value = "1";
+      d2->status[0].values[1].key = "is_degenerate";
+      d2->status[0].values[1].value = "0";
+      b.lioDiagnosticsCallback(d2);
+      check(!b.lioDegradedAt(ros::Time(5,300000000)),
+            "clearing LIO degradation while visual rollback remains must clear boost");
+    }
+    UwbAlignment flat, collinear, corrupted;
+    for (int i = 0; i < 80; ++i) {
+      const double t = 10 + i * 0.1;
+      const gtsam::Point3 p(i*0.17, 2*std::sin(i*0.15), std::cos(i*0.12));
+      nav_msgs::OdometryPtr odom(new nav_msgs::Odometry);
+      odom->header.stamp.fromSec(t);
+      odom->pose.pose = b.poseToMessage(gtsam::Pose3(gtsam::Rot3(), p));
+      b.rawOdomCallback(odom);
+      auto msg = uwb_serial_driver::UwbRangeArrayPtr(new uwb_serial_driver::UwbRangeArray);
+      msg->header.stamp = odom->header.stamp;
+      msg->timestamp_source = msg->DEVICE_TIME_MAPPED_LOCAL;
+      msg->timestamp_uncertainty_ns = 1000000;
+      msg->round_sequence = i+1;
+      for (int j = 0; j < 3; ++j) {
+        uwb_serial_driver::UwbRange r;
+        r.anchor_id = j;
+        r.valid = true;
+        const gtsam::Point3 a = rotation.rotate(anchors[j]) + offset;
+        r.raw_range_m = (p + b.config_.uwb_tag_lever_arm_body_m - a).norm() + 0.1;
+        if (i == 0) r.source_format = "FrAmE7";
+        if (i == 79) r.raw_range_m += 1.5;
+        msg->ranges.push_back(r);
+        const gtsam::Point3 level(p.x(),p.y(),0), line(j*4,0,1);
+        check(!flat.add({j,level,anchors[j],(level-anchors[j]).norm()},t,30,4,.1),
+              "vertical mirror ambiguity must not lock");
+        check(!collinear.add({j,p,line,(p-line).norm()},t,30,4,.1),
+              "collinear anchors must not lock");
+        check(!corrupted.add({j,p,anchors[j],100.0+i},t,30,4,.1),
+              "inconsistent ranges must not lock");
+      }
+      const auto before = b.uwb_factor_count_;
+      if (i == 78) report(t, "is_degenerate", "1");
+      b.uwbRangeCallback(msg);
+      if (i == 0)
+        check(b.uwb_invalid_rejected_ == 3 && b.uwb_alignment_.samples.empty(),
+              "FRAME7 leaked into alignment");
+      if (!b.alignmentReady()) check(!b.uwb_factor_count_, "factor before alignment");
+      if (i == 79)
+        check(before == b.uwb_factor_count_ && b.last_reject_reason_ == "UWB_NIS_GATE",
+              "adaptive sigma bypassed nominal NIS gate");
+    }
+    check(b.uwb_lio_degraded_factors_ == 3, "diagnostic did not reach accepted factors");
+    check(b.alignmentReady() && b.uwb_alignment_.rotation.isApprox(rotation.matrix(),1e-5) &&
+          b.uwb_alignment_.translation.isApprox(offset,1e-5), "4-DoF fit failed");
+    check(!b.backend_halted_ && b.livo_factor_count_ && b.uwb_factor_count_ &&
+          !b.gnss_factor_count_ && b.uwb_accepted_ + b.uwb_rejected_ +
+          b.uwb_calibration_count_ == b.uwb_received_, "standalone graph accounting");
+
+    UwbResidualWindow window;
+    for (int i=0; i<10; ++i) window.record(0, i*.1, .32, gtsam::Vector3::UnitX());
+    check(window.noiseScale(0,1,.15,4,20) > 4, "one biased anchor increased trust");
+    for (int i=0; i<10; ++i) window.record(1, 1+i*.1, -.32, gtsam::Vector3::UnitY());
+    const double scale = window.noiseScale(0,2,.15,4,20);
+    check(window.noiseScale(0,1,.15,4,20) > 4 &&
+          scale >= 1.0 && scale < std::sqrt(20.0/1.1) &&
+          window.noiseScale(0,28,.15,4,20) == 4, "residual window time or confidence");
+    UwbResidualWindow moving;
+    for (int i = 0; i < 16; ++i) {
+      for (int j = 0; j < 2; ++j) {
+        const double angle = .2 * i + j;
+        const gtsam::Vector3 ray(std::cos(angle), std::sin(angle), 0.);
+        moving.record(j, i*.1, .25 * ray.x(), ray);
+      }
+    }
+    check(moving.noiseScale(0,1.6,.15,4,20) == 1., "coherent displacement missed");
+    std::cout << "standalone UWB: PASS (4-DoF, observability, FRAME7, nominal NIS, adaptive noise)\n";
+  }
 
   static bool rejectsNonFiniteLeverArm() {
     RtkFixedLagBackend backend;
@@ -985,6 +1278,59 @@ void testTrueFixedLagMarginalization() {
             "fixed-lag smoother retained an expired variable");
 }
 
+void testUwbAndBetweenShareFixedLagGraph() {
+  // Synthetic factor-level regression only: no hardware calibration or UWB3
+  // time-validity claim. Both runs use identical node times, priors and noise.
+  const auto run = [](bool add_ranges) {
+    gtsam::IncrementalFixedLagSmoother smoother(2.0);
+    gtsam::Vector6 sigmas;
+    sigmas << 0.0003, 0.0003, 0.0003, 0.05, 0.001, 0.001;
+    const auto between_noise = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+    const auto prior_noise = gtsam::noiseModel::Isotropic::Sigma(6, 0.001);
+    const auto range_noise = gtsam::noiseModel::Robust::Create(
+        gtsam::noiseModel::mEstimator::Huber::Create(2.5),
+        gtsam::noiseModel::Isotropic::Sigma(1, 0.10));
+    const gtsam::Point3 anchor(15.0, 4.0, 0.0);
+    for (int i = 0; i <= 10; ++i) {
+      const gtsam::Key key = gtsam::Symbol('x', i);
+      const gtsam::Pose3 raw(gtsam::Rot3(), gtsam::Point3(1.01 * i, 0, 0));
+      gtsam::NonlinearFactorGraph factors;
+      if (i == 0)
+        factors.add(gtsam::PriorFactor<gtsam::Pose3>(key, raw, prior_noise));
+      else
+        factors.add(gtsam::BetweenFactor<gtsam::Pose3>(
+            gtsam::Symbol('x', i - 1), key,
+            gtsam::Pose3(gtsam::Rot3(), gtsam::Point3(1.01, 0, 0)),
+            between_noise));
+      if (add_ranges)
+        factors.add(fast_livo_backend::UwbRangeFactor(
+            key, anchor, (gtsam::Point3(i, 0, 0) - anchor).norm(),
+            gtsam::Point3::Zero(), range_noise));
+      gtsam::Values values;
+      values.insert(key, raw);
+      gtsam::FixedLagSmoother::KeyTimestampMap timestamps;
+      timestamps[key] = i;
+      smoother.update(factors, values, timestamps);
+    }
+    std::size_t between_count = 0, range_count = 0;
+    for (const auto &factor : smoother.getFactors()) {
+      if (dynamic_cast<const gtsam::BetweenFactor<gtsam::Pose3> *>(factor.get())) ++between_count;
+      if (dynamic_cast<const fast_livo_backend::UwbRangeFactor *>(factor.get())) ++range_count;
+    }
+    require(smoother.timestamps().size() <= 3 && between_count >= 2,
+            "shared graph lost BetweenFactors or failed fixed-lag marginalization");
+    require(add_ranges ? range_count >= 2 : range_count == 0,
+            "shared graph UWB factor presence is wrong");
+    return smoother.calculateEstimate<gtsam::Pose3>(gtsam::Symbol('x', 10)).x();
+  };
+  const double baseline_x = run(false), ranges_x = run(true);
+  require(std::abs(baseline_x - 10.1) < 1e-8 &&
+              std::isfinite(ranges_x) && ranges_x < baseline_x - 1e-4 && ranges_x > 9.9,
+          "UWB factor did not produce a bounded change in the shared graph");
+  std::cout << "SYNTHETIC_SHARED_GRAPH baseline_x=" << baseline_x
+            << " uwb_x=" << ranges_x << " (not a real-data fusion result)\n";
+}
+
 void testStandardFixedLagMarginalization() {
   require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::
               runStandardFixedLagCheck(),
@@ -993,13 +1339,67 @@ void testStandardFixedLagMarginalization() {
 
 }  // namespace
 
+void testLocalizationQualityEvidence() {
+  using fast_livo_backend::LocalizationQuality;
+  LocalizationQuality q;
+  q.status(1, true, 4, 4);
+  q.factor(1, true, "ACCEPTED");
+  require(q.observationState(1, true, true, 2, false, true) ==
+              "NO_DETECTED_OBSERVATION_CONFLICT", "normal quality evidence");
+  require(q.observationState(1, true, true, 1, false, true) ==
+              "UWB_ANCHORS_INSUFFICIENT", "one anchor evidence");
+  require(q.observationState(1, true, true, 2, true, true) ==
+              "UWB_GEOMETRY_DEGENERATE", "geometry evidence");
+  q.factor(1.5, false, "GNSS_NIS_TOO_LARGE");
+  q.factor(1.5, false, "GNSS_NIS_TOO_LARGE");
+  q.factor(1.4, false, "GNSS_NIS_TOO_LARGE");
+  require(q.rejection_streak == 1 && !q.persistent_conflict &&
+              q.ignored_old_evidence == 2, "duplicates cannot manufacture persistent conflict");
+  q.factor(2, true, "ACCEPTED");
+  require(!q.persistent_conflict, "isolated outlier does not request relocation");
+  q.status(3, false, 0, 0);
+  require(q.observationState(3, true, true, 2, false, true) ==
+              "GNSS_UNAVAILABLE", "NoFix cannot be accepted quality");
+  q.status(4, true, 4, 4);
+  q.factor(4, false, "GNSS_NIS_TOO_LARGE");
+  q.factor(4.5, false, "GNSS_NIS_TOO_LARGE");
+  q.factor(5, false, "GNSS_NIS_TOO_LARGE");
+  require(q.persistent_conflict && q.observationState(5, true, true, 0, false, true) ==
+              "PERSISTENT_GNSS_UWB_STATE_CONFLICT_SOURCE_UNKNOWN", "historical conflict survives empty UWB support");
+  q.status(5.5, true, 4, 4);
+  q.factor(5.5, true, "ACCEPTED");
+  require(q.persistent_conflict && q.reception_resumed && q.observationState(
+              5.5, true, true, 2, false, true) ==
+              "GNSS_RECEPTION_RESUMED_ABSOLUTE_UNCONFIRMED", "reacceptance cannot clear trust warning");
+  q.status(3, true, 4, 4);
+  require(q.status_stamp == 5.5, "late status cannot refresh availability");
+  require(q.observationState(7, true, true, 2, false, true) ==
+              "GNSS_UNAVAILABLE", "silent GNSS loss expires on sensor clock");
+  LocalizationQuality coherent_shift;
+  for (int i = 1; i <= 4; ++i) coherent_shift.factor(i, true, "ACCEPTED");
+  require(!coherent_shift.persistent_conflict, "undetectable coherent shift is not fabricated as detected");
+  // The quality observer consumes decisions, never re-gates NIS (including the
+  // 9.036/8.963 UWB scheduling boundary), and has no trust/reset output API.
+  require(!LocalizationQuality::fresh(1, 2, 1), "future stamps cannot be fresh");
+  std::cout << "localization_quality_evidence_self_test: PASS" << std::endl;
+}
+
 int main() {
   ros::Time::init();
   try {
+    testLocalizationQualityEvidence();
+    require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::
+                uwbPendingCapacityBeforeInitialization(),
+            "UWB queue capacity must hold before alignment/graph initialization");
+    require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::captureOnlyAdmission(), "FRAME7 and receive-only timestamps cannot enter the graph");
+    require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::genericIngressOrdering(), "generic UWB admission, ordering and duplicate identity");
+    require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::uwb3DiagnosticContract(),
+            "UWB3 metadata/time/bias/disabled-factor contract failed");
     testAlignment();
     testKeyframeSelection();
     testLeverArmFactor();
     testUwbRangeFactorJacobian();
+    fast_livo_backend::RtkFixedLagBackendSelfTestAccess::runStandaloneUwb();
     testRawPoseInterpolation();
     testAlignmentBoundaryTransition();
     testEndOfStreamGnssRejection();
@@ -1015,6 +1415,7 @@ int main() {
             "gravity consistency checks failed");
     testResultReferenceLeverArm();
     testTrueFixedLagMarginalization();
+    testUwbAndBetweenShareFixedLagGraph();
     testStandardFixedLagMarginalization();
   } catch (const std::exception &error) {
     std::cerr << "rtk_fixed_lag_backend_self_test: FAIL: " << error.what()

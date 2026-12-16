@@ -194,6 +194,140 @@ void checkDirectionalProjectorNormalEquation()
           "strong translation directions changed unexpectedly");
 }
 
+void checkHorizontalGuard()
+{
+  const Eigen::Matrix3d frame = Eigen::AngleAxisd(
+      0.7, Eigen::Vector3d(1, 2, 3).normalized()).toRotationMatrix();
+  auto projector = [&](const Eigen::Vector3d &values) {
+    const auto metrics = fast_livo::analyzeLioPoseInformation(
+        blockDiagonalInformation(Eigen::Vector3d::Ones(), values, frame), 1e-6, true);
+    return fast_livo::lioWeakHorizontalProjector(metrics, -9.81 * frame.col(2), 0.02);
+  };
+  require(projector({10, 10, 0.01}).isZero(), "vertical degeneracy suppressed horizontal motion");
+  require(projector({10, 10, 10}).isZero(), "well constrained hall affected");
+  const Eigen::Matrix3d corridor = projector({0.01, 5, 10});
+  require(corridor.isApprox(frame.col(0) * frame.col(0).transpose()),
+          "corridor projector lost strong or vertical direction");
+  const Eigen::Matrix3d ground = projector({0.01, 0.01, 10});
+  require(ground.isApprox(Eigen::Matrix3d::Identity() - frame.col(2) * frame.col(2).transpose()),
+          "two equally weak directions must be independent of eigenvector order");
+  int recovery = 0;
+  bool frozen = false;
+  for (int i = 0; i < 400; ++i)
+  {
+    frozen = fast_livo::updateLioMapFreeze(frozen, true, false, 3, recovery);
+    require(frozen, "ongoing slip must never resume insertion on timeout");
+  }
+  for (bool healthy : {true, true, false, true, true})
+  {
+    frozen = fast_livo::updateLioMapFreeze(frozen, false, healthy, 3, recovery);
+    require(frozen, "rejected scan counted towards recovery");
+  }
+  require(!fast_livo::updateLioMapFreeze(frozen, false, true, 3, recovery) && recovery == 0,
+          "stable committed scans failed to release map freeze");
+}
+
+void checkDegeneracyMapFreezePolicy()
+{
+  auto make_base = []() {
+    fast_livo::LioDegeneracyMapFreezeInput in;
+    in.map_guard_enabled = true;
+    in.freeze_on_degeneracy = true;
+    in.is_severely_degenerate = true;
+    in.direction_conflict = false;
+    in.committed = true;
+    in.committed_map_inserts = 20;
+    in.predicted_speed_mps = 0.0;
+    in.step_displacement_m = 0.0;
+    return in;
+  };
+
+  // 1. Initial stationary severe degeneracy: allow initial map construction.
+  {
+    auto in = make_base();
+    in.committed_map_inserts = 4;
+    require(!fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "initial stationary scan must allow base map construction");
+  }
+  // 2. Post-warmup verified stationary: avoid pointless freeze.
+  {
+    auto in = make_base();
+    in.predicted_speed_mps = 0.02;
+    in.step_displacement_m = 0.002;
+    require(!fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "verified stationary scan should not trigger severe-degeneracy freeze");
+  }
+  // 3. Post-warmup slow continuous motion (0.20 m/s): must trigger freeze (no low-speed blind spot).
+  {
+    auto in = make_base();
+    in.predicted_speed_mps = 0.20;
+    in.step_displacement_m = 0.020;
+    require(fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "slow continuous motion (0.20 m/s) under severe degeneracy must request freeze");
+  }
+  // 4. Independent map guard (direction_guard off, map_guard enforce, no direction conflict): works.
+  {
+    auto in = make_base();
+    in.predicted_speed_mps = 1.0;
+    in.step_displacement_m = 0.10;
+    require(fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "independent severe-degeneracy map guard must trigger while moving");
+  }
+  // 5. Non-finite speed or step must never be treated as stationary.
+  {
+    auto in = make_base();
+    in.predicted_speed_mps = std::numeric_limits<double>::quiet_NaN();
+    in.step_displacement_m = 0.0;
+    require(fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "non-finite predicted speed must not be treated as stationary");
+    in.predicted_speed_mps = 0.0;
+    in.step_displacement_m = std::numeric_limits<double>::infinity();
+    require(fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "non-finite step displacement must not be treated as stationary");
+  }
+  // 6. Exact warmup boundary (14 vs 15 committed map inserts).
+  {
+    auto in = make_base();
+    in.predicted_speed_mps = 0.5;
+    in.step_displacement_m = 0.05;
+    in.committed_map_inserts = 14;
+    require(!fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "14 committed map inserts must remain in warmup");
+    in.committed_map_inserts = 15;
+    require(fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "15 committed map inserts must exit warmup and request freeze");
+  }
+  // 7. Direction conflict overrides warmup/stationary exemptions.
+  {
+    auto in = make_base();
+    in.committed_map_inserts = 2;
+    in.direction_conflict = true;
+    require(fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "direction conflict must always request freeze");
+  }
+  // 8. Already frozen + decelerate to stationary while still severely degenerate: stays frozen.
+  {
+    auto in = make_base();
+    in.predicted_speed_mps = 0.0;
+    in.step_displacement_m = 0.0;
+    const bool req = fast_livo::shouldRequestLioDegeneracyMapFreeze(in);
+    const bool healthy = in.committed && !in.direction_conflict && !in.is_severely_degenerate;
+    int recovery = 0;
+    const bool still_frozen = fast_livo::updateLioMapFreeze(true, req, healthy, 8, recovery);
+    require(still_frozen && recovery == 0,
+            "decelerating to zero while still severely degenerate must not prematurely unfreeze");
+  }
+  // 9. Single weak corridor axis (is_severely_degenerate=false): never requests severe freeze.
+  {
+    auto in = make_base();
+    in.is_severely_degenerate = false;
+    in.predicted_speed_mps = 1.5;
+    in.step_displacement_m = 0.15;
+    require(!fast_livo::shouldRequestLioDegeneracyMapFreeze(in),
+            "single weak corridor axis must not trigger severe-degeneracy map freeze");
+  }
+}
+
 } // namespace
 
 int main()
@@ -206,6 +340,8 @@ int main()
     checkInvalidInputsReturnSafely();
     checkExtremeConditionNumber();
     checkDiagnosticModeDoesNotMutateInputs();
+    checkHorizontalGuard();
+    checkDegeneracyMapFreezePolicy();
     checkRelativeDirectionWeights();
     checkDirectionalProjectorNormalEquation();
     std::cout << "lio_degeneracy_self_test: PASS\n";

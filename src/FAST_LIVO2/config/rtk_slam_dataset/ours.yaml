@@ -99,6 +99,8 @@ imu:
   gyr_cov: 0.3
 
 lio:
+  # 连续拒帧达到此数后，拒帧不累积 IMU 平移，速度清零。LIO 提交后恢复，0 关闭。
+  reject_hold_frames: 5
   max_iterations: 5
   map_update_stride: 1
   dept_err: 0.02
@@ -110,16 +112,34 @@ lio:
   layer_init_num: [5, 5, 5, 5, 5]
 
 lio_degeneracy:
-  # Diagnostics feed Ours' guarded visual path, but are not allowed to modify
-  # the state in this baseline.
   enable_observability_diagnostics: true
-  enable_state_intervention: false
+  enable_state_intervention: false # A/B switch: true enables both auto guards before node startup
+  use_conditional_translation_information: true # Schur-complement rotation before testing translation
+  rotation_regularization: 1.0e-6 # positive regularizer for Hrr in the Schur complement
+  min_effective_features: 50
+  min_translation_eigenvalue: 0.0 # 0 disables the absolute gate until sensor-specific calibration is available
+  max_translation_condition_number: 1000.0
+  min_translation_eigenvalue_ratio: 0.02
+  enter_consecutive_frames: 3
+  exit_consecutive_frames: 8
 
 lio_direction_guard:
-  mode: "off"
+  mode: "auto" # auto follows enable_state_intervention. Explicit off/diagnostic/enforce supported.
+  min_predicted_speed_mps: 0.30
+  min_velocity_weak_direction_cos: 0.70
+  # Also require these absolute floors for one-scan weak-axis outliers (>3 prior std dev).
+  max_opposite_correction_m: 0.03
+  max_opposite_velocity_correction_mps: 0.03 # cross-covariance can slow velocity before position corrections become large
+  enter_consecutive_frames: 2 # sustained opposite corrections, counted once per committed scan
+  exit_consecutive_frames: 5
 
 lio_map_guard:
-  mode: "off"
+  mode: "auto" # auto follows enable_state_intervention. Explicit off/diagnostic/enforce supported.
+  freeze_on_degeneracy: true
+  freeze_on_direction_reject: true
+  severe_translation_eigenvalue_ratio: 0.005 # geometry alone freezes for two weak horizontal axes or insufficient support
+  recovery_consecutive_frames: 8 # committed scans clear of conflict and severe degeneracy
+  maximum_freeze_frames: 300 # warn once after this many frozen updates (0 silences). Never force insertion.
 
 local_map:
   # Native bounded-map mode is necessary for the 0.39--1.04 km sequences.
@@ -232,6 +252,8 @@ runtime_guard:
   enable: false
 
 diagnostics:
+  # 每 N 次 LIO 上报溢出总数、连续拒帧和护栏状态。0 仅在护栏切换和退出时上报。
+  event_interval_frames: 200
   runtime_memory_monitor_en: false
   console_interval_frames: 500
   csv_flush_interval_rows: 500

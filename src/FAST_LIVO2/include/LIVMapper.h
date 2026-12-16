@@ -25,7 +25,6 @@ which is included as part of this source code package.
 #include <cv_bridge/cv_bridge.h>
 #include <image_transport/image_transport.h>
 #include <nav_msgs/Path.h>
-#include <netinet/in.h>
 #include <std_msgs/Bool.h>
 #include <vikit/camera_loader.h>
 
@@ -49,7 +48,7 @@ public:
   bool publishRawBackendOdometryMessage(const nav_msgs::Odometry &odometry);
   void finishRawBackendOdometry(bool committed);
   V3D outputPosition() const;
-  void savePCD();
+  void savePCD(bool final = true);
   void print_landmarks();
   void processImu();
   bool shouldSelectVisualFrame();
@@ -65,7 +64,8 @@ public:
   void logLioTransaction();
   void logLioMotionConsistency();
   void logLivoScanContract();
-  void logRuntimeEventCounts(bool final_snapshot);
+  void updateLioHealth(bool committed);
+  void logRuntimeEventCounts(bool final_snapshot, bool transition = false);
   void publishFullStateShadowGeometry();
   
   bool sync_packages(LidarMeasureGroup &meas);
@@ -86,9 +86,6 @@ public:
   void publish_odometry(const ros::Publisher &pubOdomAftMapped);
   void publish_mavros(const ros::Publisher &mavros_pose_publisher);
   void publish_path(const ros::Publisher pubPath);
-  void initializeUdpReporter();
-  void sendUdpMessage(const std::string &message);
-  void sendUdpPose(const Eigen::Vector3d &position);
   void readParameters(ros::NodeHandle &nh);
   template <typename T> void set_posestamp(T &out);
   template <typename T> void pointBodyToWorld(const Eigen::Matrix<T, 3, 1> &pi, Eigen::Matrix<T, 3, 1> &po);
@@ -123,7 +120,7 @@ public:
   bool save_log_en = true;
   bool pos_output_enable_timestamp_ = true;
   std::string pos_output_format_ = "timestamp_xyz_quat";
-  int pcd_save_interval = -1, pcd_index = 0;
+  int pcd_save_interval = -1, pcd_index = 0, pcd_scan_wait_num = 0;
   int pub_scan_num = 1;
   int pub_scan_num_nominal_ = 1;
   int pub_scan_num_degraded_ = 4;
@@ -185,10 +182,6 @@ public:
   int lidar_en = 1;
   bool is_first_frame = false;
   bool aruco_landmarks_en = false;
-  bool udp_report_en = false;
-  std::string udp_target_ip_;
-  int udp_report_port_ = 0;
-  std::string udp_device_id_;
   int grid_size, patch_size, grid_n_width, grid_n_height, patch_pyrimid_level;
   int vio_min_retrieve_points_ = 45;
   bool vio_visual_spatial_coverage_gate_en_ = false;
@@ -300,7 +293,7 @@ public:
   ofstream fout_pre, fout_out, fout_pcd_pos, fout_points, fout_lio_degeneracy,
       fout_lio_directional_shadow, fout_lio_transaction,
       fout_lio_motion_consistency, fout_runtime_memory, fout_runtime_events,
-      fout_visual_image_flow, fout_livo_scan_contract;
+      fout_visual_image_flow, fout_livo_scan_contract, fout_motion_events;
   int visual_image_flow_pending_rows_ = 0;
   int lio_directional_shadow_pending_rows_ = 0;
   int lio_transaction_pending_rows_ = 0;
@@ -344,6 +337,7 @@ public:
   ros::Publisher pubLaserCloudMap;
   ros::Publisher pubOdomAftMapped;
   ros::Publisher pubRawBackendOdom;
+  ros::Publisher pubLioDiagnostics;
   ros::Publisher pubFullStateShadowGeometry;
   ros::Publisher pubPath;
   ros::Publisher pubLaserCloudDyn;
@@ -376,6 +370,12 @@ public:
   int diagnostics_csv_flush_interval_rows_ = 100;
   int lio_diagnostics_pending_rows_ = 0;
   bool deterministic_debug_en_ = false;
+  int event_interval_frames_ = 200;
+  int reject_hold_frames_ = 5;
+  bool lio_hold_active_ = false;
+  bool visual_innovation_rejected_ = false;
+  V3D pre_prediction_velocity_ = V3D::Zero();
+  V3D pre_prediction_position_ = V3D::Zero();
   struct RuntimeEventCounters
   {
     std::uint64_t lidar_received = 0;
@@ -386,6 +386,7 @@ public:
     std::uint64_t lio_attempted = 0;
     std::uint64_t lio_committed = 0;
     std::uint64_t lio_rejected = 0;
+    std::uint64_t consecutive_lio_rejects = 0;
     std::uint64_t vio_attempted = 0;
     std::uint64_t vio_accepted = 0;
     std::uint64_t vio_rejected = 0;
@@ -395,9 +396,10 @@ public:
   bool lio_map_guard_hard_limit_latched_ = false;
   int lio_map_guard_recovery_frames_ = 0;
   int lio_map_guard_freeze_frames_ = 0;
-  int udp_socket_fd_ = -1;
-  struct sockaddr_in udp_target_addr_ {};
-  bool udp_socket_ready_ = false;
+  int lio_committed_map_inserts_ = 0;
+  bool has_last_lio_committed_pos_ = false;
+  V3D last_lio_committed_pos_ = V3D::Zero();
+  void publishEmptyScanLioHealthDiagnostic();
 
   bool adaptive_visual_selector_en = true;
   double keyframe_trans_thresh_min_ = 0.08;

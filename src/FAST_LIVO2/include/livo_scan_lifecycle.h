@@ -88,7 +88,7 @@ private:
 
   void noteStateTime(double timestamp)
   {
-    if (timestamp < last_state_time_ - kTimeEpsilon)
+    if (timestamp < last_state_time_)
     {
       snapshot_.state_time_monotonic = false;
       throw std::logic_error("LIVO state timestamp moved backwards");

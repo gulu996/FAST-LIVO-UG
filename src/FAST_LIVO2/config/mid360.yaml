@@ -181,7 +181,7 @@ uwb:
   replay_file: "/home/gulu/Downloads/uwb/0709.txt" # 离线UWB测距文件。
   time_offset_s: 1.14 # 对齐定义：aligned_time=txt重建测量时间+offset；正数表示UWB延后。
   replay_match_threshold_s: 0.05 # 回放量测与LiDAR帧的最大匹配时间差。
-  anchor_frame_align_en: true # 仅旧前端使用；因子后端要求先离线对齐并改为false，不能用1~2锚在线估计完整6DoF。
+  anchor_frame_align_en: true # 纯 UWB 后端在线估计 yaw 和平移，需重力对齐且至少 3 个非共线锚点。已在 LIVO 系时设为 false。
   range_noise_m: 0.10 # UWB单次测距标准差；测距抖动大就调大，系统会更少相信UWB。
   max_residual_m: 6.0 # 单个测距残差硬门限，超过直接拒绝。
   anchors:
@@ -197,6 +197,8 @@ uwb:
       range_bias_m: 0.33 # 移动标签—出口基站固定设备对的测距正偏差，待独立标定后填写。
   tag_offset_body: [-0.12, 0.0, 0.12] # UWB标签相对FAST-LIVO body原点的杆臂，按body坐标轴填写，单位米。
 lio:
+  # 连续拒帧达到此数后，拒帧不累积 IMU 平移，速度清零。LIO 提交后恢复，0 关闭。
+  reject_hold_frames: 5
   max_iterations: 3
   map_update_stride: 2 # 仅每2帧更新一次地图体素，优先实时定位（可降建图细节）
   icp_min_iterations: 1 # ICP最小迭代次数：至少做1次
@@ -215,7 +217,7 @@ lio:
 # lio/min_eigen_value, which only classifies an individual voxel as planar.
 lio_degeneracy:
   enable_observability_diagnostics: true
-  enable_state_intervention: false # experimental intervention is intentionally unavailable in this stable baseline
+  enable_state_intervention: false # A/B switch: true enables both auto guards before node startup
   use_conditional_translation_information: true # Schur-complement rotation before testing translation
   rotation_regularization: 1.0e-6 # positive regularizer for Hrr in the Schur complement
   min_effective_features: 50
@@ -226,21 +228,22 @@ lio_degeneracy:
   exit_consecutive_frames: 8
 
 lio_direction_guard:
-  mode: "diagnostic" # off/diagnostic/enforce; enforce currently falls back to diagnostic
+  mode: "auto" # auto follows enable_state_intervention. Explicit off/diagnostic/enforce supported.
   min_predicted_speed_mps: 0.30
   min_velocity_weak_direction_cos: 0.70
+  # Also require these absolute floors for one-scan weak-axis outliers (>3 prior std dev).
   max_opposite_correction_m: 0.03
   max_opposite_velocity_correction_mps: 0.03 # cross-covariance can slow velocity before position corrections become large
-  enter_consecutive_frames: 1 # diagnostic log showed isolated bad corrections before the first zero crossing
+  enter_consecutive_frames: 2 # sustained opposite corrections, counted once per committed scan
   exit_consecutive_frames: 5
 
 lio_map_guard:
-  mode: "off" # off/diagnostic/enforce
+  mode: "auto" # auto follows enable_state_intervention. Explicit off/diagnostic/enforce supported.
   freeze_on_degeneracy: true
   freeze_on_direction_reject: true
-  severe_translation_eigenvalue_ratio: 0.002 # below the diagnostic P1=0.00315; ordinary tunnel anisotropy must not starve the local map
-  recovery_consecutive_frames: 3
-  maximum_freeze_frames: 20 # hard limit counted only on map-insertion-eligible frames
+  severe_translation_eigenvalue_ratio: 0.005 # geometry alone freezes for two weak horizontal axes or insufficient support
+  recovery_consecutive_frames: 8 # committed scans clear of conflict and severe degeneracy
+  maximum_freeze_frames: 300 # warn once after this many frozen updates (0 silences). Never force insertion.
 
 local_map:  
   map_sliding_en: true
@@ -287,6 +290,8 @@ debug:
   vio_console_timing_print_stride: 1
 
 diagnostics:
+  # 每 N 次 LIO 上报溢出总数、连续拒帧和护栏状态。0 仅在护栏切换和退出时上报。
+  event_interval_frames: 200
   console_interval_frames: 20
   csv_flush_interval_rows: 100
   runtime_memory_monitor_en: true
@@ -301,22 +306,70 @@ pos_output:
   format: "timestamp_xyz_quat"
 
 pcd_save:
-  pcd_save_en: false
+  pcd_save_en: true
   save_log_en: true # 日志写盘
   save_path: "/home/gulu/data"
   global_map_pub: true   #need to set pcd_save_en true, x86上请设为false
   colmap_output_en: false # need to set interval = -1
   filter_size_pcd: 0.05
-  max_cache_points: 40000 # 缓存点云硬上限（RGB或强度）
+  max_cache_points: 40000 # 达到此点数就完整写出一块，不删旧点；单帧可越过阈值
   interval: 100
-  # how many LiDAR frames saved in each pcd file;
-  # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
+  # 保存调用间隔；点数阈值也会提前触发写出，正常退出补存尾块。
+  # -1 禁用间隔写出；仍受 max_cache_points 触发分块。<=0 点数阈值才禁用容量分块。
 
 udp_report:
-  en: true
-  device_id: "fast_livo2_001"
-  target_ip: "127.0.0.1"
-  target_port: 9000
+  en: false # 前端旧 UDP 已移除。独立发送节点使用 config/udp_report.yaml。
+
+# 仅由显式启动的双站一维实验节点读取。UWB3 绝对测量时间仍未验证。
+uwb_tunnel_1d:
+  alignment_mode: corridor_parallel # 直走廊平行运动初始化；online_initialize 为完整配准研究模式
+  baseline_m: 22.180               # ID1→ID2 水平天线间距（m）；换场重测。自动生成两站 XYZ、里程和中心线
+  baseline:                        # 四事件因子的两端跨度，与天线间距 baseline_m 独立
+    mode: short_baseline            # 原配对；可选 long_baseline_dist 或 long_baseline_time
+    distance_m: 2.0                 # 距离模式要求的 LIO 绝对净里程差，折返不累计
+    time_s: 2.0                     # 时间模式要求的图节点间隔，必须小于 20 s lag
+    fallback: coast                 # 中断丢弃首端；short_baseline 在重新稳定后尝试一条新短边
+    output: auto                    # auto 短边沿用 legacy，长边用 smooth；也可显式指定
+    rate_mps: 0.25                  # smooth 模式附加水平偏移向量的变化率上限（m/s）
+    deadband_m: 0.002               # smooth 模式抑制微小目标变化（m），清零不受死区限制
+  id1:
+    height_m: 1.670                 # 天线高程（m）；两站与 TAG 的起点地面使用同一标高基准，换场重测
+    bias_m: 0.2894                  # raw 减此值（m）；历史候选补偿，仅在新场地测量确认后沿用
+    los: full_span                  # 操作者确认全程视距；有遮挡时填 [[起点里程, 终点里程], ...]，单位 m
+  id2:
+    height_m: 1.650                 # ID2 天线高程（m）；换场重测，注意两端地面高差
+    bias_m: 0.0                     # raw 减此值（m）；零表示未施加固定补偿
+    los: full_span                  # 按 ID1 为零点的里程填写；full_span 自动展开
+  half_width_m: 2.0                 # TAG 距基站水平连线的最大横向距离（m）；换场复核
+  tag_arm_body_m: [-0.16669804969022034, -0.023264907584588466, 0.1281325984185251] # IMU→TAG 向量（m），IMU 三轴；换安装重测
+  tag_height_above_floor_m: 0.458    # TAG 天线离当地地面的高（m）；换安装重测
+  initial_floor_z_m: 0.0            # 起始地面高程（m）；换起点复核。历史场地低端为 -0.02 m
+  floor_variation_m: 0.10            # 相对起点的最大地面/天线高度变化（m）；换场核实，不用于限制输出 Z
+  height_uncertainty_m: 0.02        # TAG 高度与共用标高的预留误差（m）；根据现场测量复核
+  range_sigma_m: 0.10               # 补偿后的单次测距标准差（m）；用设备实测复核
+  # device_range_m: [最小斜距, 最大斜距] # 可选，硬件确认的原始测距范围（m）；未知时保留注释
+  corridor_parallel:
+    min_motion_m: 5.0               # 平行初始化要求的净位移（m）；按可用直行距离复核
+    static_s: 1.5                   # 平行初始化的最短起步前静止时间（s）
+    motion_timeout_s: 60.0          # 从运动开始等待重新停车的时间上限（s）
+  online_alignment:
+    reliability_stage: V0          # 完整配准实验等级 V0/V1/V2/V3a/V3/V4；平行模式使用 V1 的速率逻辑
+    static_window_s: 3.0            # 完整配准模式的静止窗口（s）
+    timeout_s: 120.0                # 完整配准模式的候选超时（s）
+  selection:
+    max_transport_speed_mps: 2.0    # TAG 物理速度上界（m/s），含杆臂运动；车载按平台核定，动态门控另估实时速度
+    hysteresis_m: 0.30              # 两站端点禁入带（m）
+    min_abs_cos: 0.30               # 测距对纵向的最小灵敏度，无量纲；近站退化检查
+    dwell_s: 0.30                   # 合格双站观测需稳定的最短时间（s）
+    max_pair_skew_s: 0.12           # 异步双站配对最大时间差（s）；不改变绝对时间准入
+    max_epoch_gap_s: 1.0            # 中断后重新配对的时间上限（s）
+  motion:
+    speed_uncertainty_mps: 0.5      # 短时 TAG 速度估计的余量（m/s）；车载按数据复核
+    acceleration_bound_mps2: 3.0   # 门控预测的 TAG 加速度余量（m/s²），覆盖制动和杆臂运动；按平台复核
+  graph:
+    nis_limit: 9.0                  # 标量增量 NIS 门控，无量纲；沿用冻结值，换场通常保持
+    huber_k: 2.5                    # Huber 转折点，以标准差为单位；沿用冻结值
+    max_residual_m: 6.0             # 单个增量创新的硬上限（m）；沿用冻结值，非绝对位置差
 
 aruco_landmarks:
   aruco_landmarks_en: false
