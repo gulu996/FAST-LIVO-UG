@@ -8,7 +8,8 @@ namespace {
 bool configureRunLogDirectory(ros::NodeHandle &node) {
   ros::NodeHandle params(node, "rtk_backend");
   bool enabled = true;
-  bool uwb_enabled = false;
+  bool uwb_enabled = false, loop_enabled = false;
+  node.param("loop_closure/enable", loop_enabled, false);
   bool save_results = true;
   bool save_text_log = true;
   std::string output_directory;
@@ -17,7 +18,7 @@ bool configureRunLogDirectory(ros::NodeHandle &node) {
   GnssFusionPolicy fusion_policy;
   if (!loadGnssFusionPolicy(node, fusion_policy)) return false;
   enabled = enabled &&
-            (fusion_policy.componentEnabled(true) || uwb_enabled);
+            (fusion_policy.componentEnabled(true) || uwb_enabled || loop_enabled);
   params.param("save_results", save_results, save_results);
   params.param("save_text_log", save_text_log, save_text_log);
   params.param("output_directory", output_directory, output_directory);

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "uwb_alignment.h"
+#include "loop_closure.h"
+#include <gtsam/nonlinear/ISAM2.h>
 #include <diagnostic_msgs/DiagnosticArray.h>
 #include <fast_livo/GnssStatus.h>
 #include <fast_livo/RtkBackendStatus.h>
@@ -96,6 +98,8 @@ struct UwbAnchorConfig {
 };
 
 struct BackendConfig {
+  std::string graph_mode = "fixed_lag";
+  LoopOptions loop;
   bool enable = true;
   bool accept_rtk_fixed = true;
   bool accept_rtk_float = false;
@@ -266,6 +270,7 @@ class RtkFixedLagBackend {
     gtsam::Pose3 raw_pose;
     gtsam::Pose3 optimized_pose;
     bool measurement_triggered = false;
+    double travel = 0.0;
   };
 
   struct ArchiveRecord {
@@ -291,6 +296,13 @@ class RtkFixedLagBackend {
   void closeResultFiles();
   void lioDiagnosticsCallback(const diagnostic_msgs::DiagnosticArrayConstPtr &message);
   bool lioDegradedAt(const ros::Time &stamp) const;
+  void cloudCallback(const sensor_msgs::PointCloud2ConstPtr &cloud);
+  void pairClouds();
+  void applyLoops();
+  bool solverReady() const { return smoother_ || isam2_; }
+  gtsam::Pose3 graphPose(gtsam::Key key) const;
+  gtsam::Matrix graphCovariance(gtsam::Key key) const;
+  void refreshFixedLag();
   void rawOdomCallback(const nav_msgs::OdometryConstPtr &message);
   void gnssOdomCallback(const nav_msgs::OdometryConstPtr &message);
   void gnssStatusCallback(const fast_livo::GnssStatusConstPtr &message);
@@ -442,6 +454,12 @@ class RtkFixedLagBackend {
   std::deque<Keyframe> keyframes_;
 
   std::unique_ptr<gtsam::IncrementalFixedLagSmoother> smoother_;
+  std::unique_ptr<gtsam::ISAM2> isam2_;
+  std::unique_ptr<LoopClosure> loops_;
+  ros::Subscriber cloud_subscriber_;
+  std::deque<sensor_msgs::PointCloud2ConstPtr> clouds_;
+  ros::Time last_cloud_key_stamp_, last_online_stamp_;
+  uint64_t loop_factors_ = 0;
   gtsam::Pose3 initial_map_to_odom_;
   AlignmentResult alignment_;
   std::set<gtsam::Key> finalized_keys_;

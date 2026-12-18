@@ -44,8 +44,8 @@ public:
   void stateEstimationAndMapping();
   void handleVIO();
   void handleLIO();
-  bool publishRawBackendOdometry();
-  bool publishRawBackendOdometryMessage(const nav_msgs::Odometry &odometry);
+  bool publishRawBackendOdometry(bool committed_scan = false);
+  bool publishRawBackendOdometryMessage(const nav_msgs::Odometry &odometry, bool committed_scan);
   void finishRawBackendOdometry(bool committed);
   V3D outputPosition() const;
   void savePCD(bool final = true);
@@ -336,7 +336,8 @@ public:
   ros::Publisher pubLaserCloudEffect;
   ros::Publisher pubLaserCloudMap;
   ros::Publisher pubOdomAftMapped;
-  ros::Publisher pubRawBackendOdom;
+  ros::Publisher pubRawBackendOdom, pubBackendCloud;
+  bool pending_backend_scan_ = false;
   ros::Publisher pubLioDiagnostics;
   ros::Publisher pubFullStateShadowGeometry;
   ros::Publisher pubPath;

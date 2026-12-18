@@ -1,0 +1,7 @@
+# 在基础配置之后加载。无绝对源时同时关闭 gnss_fusion/enable 与 UWB 因子。
+# roslaunch fast_livo mapping_rtk_slam_dataset_ours.launch run_dir:=/tmp/livo_loop config_override:=$(rospack find fast_livo)/config/rtk_slam_dataset/loop_closure_global.yaml
+rtk_backend:
+  graph_mode: "global_isam2"
+  livo_continuous_time_noise_en: true
+loop_closure:
+  enable: true

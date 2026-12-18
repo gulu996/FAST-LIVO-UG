@@ -211,6 +211,8 @@ add_library(p4_fork_harness src/p4_fork_harness.cpp)
 add_library(uwb src/uwb_manager.cpp)
 add_library(gnss_adapter src/gnss_adapter.cpp)
 add_library(gnss_fault_injector src/gnss_fault_injector.cpp)
+add_library(loop_closure src/loop_closure.cpp)
+target_link_libraries(loop_closure ${PCL_LIBRARIES} ${catkin_LIBRARIES})
 add_library(rtk_fixed_lag_backend src/rtk_fixed_lag_backend.cpp src/uwb_alignment.cpp)
 add_library(fullstate_shadow_backend src/fullstate_shadow_backend.cpp)
 add_library(camera_aligned_neu_logger src/camera_aligned_neu_logger.cpp)
@@ -234,6 +236,9 @@ add_executable(gnss_fusion_policy_self_test src/gnss_fusion_policy_self_test.cpp
 add_executable(gnss_fault_injector_node src/gnss_fault_injector_node.cpp)
 add_executable(gnss_fault_injector_self_test src/gnss_fault_injector_self_test.cpp)
 add_executable(rtk_fixed_lag_backend_node src/rtk_fixed_lag_backend_node.cpp)
+add_executable(loop_closure_self_test src/loop_closure_self_test.cpp)
+add_dependencies(loop_closure_self_test ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(loop_closure_self_test rtk_fixed_lag_backend ${catkin_LIBRARIES} gtsam ${GTSAM_UNSTABLE_LIBRARY})
 add_executable(rtk_fixed_lag_backend_self_test src/rtk_fixed_lag_backend_self_test.cpp)
 target_compile_options(rtk_fixed_lag_backend_self_test PRIVATE -UNDEBUG)
 add_executable(fullstate_shadow_backend_node src/fullstate_shadow_backend_node.cpp)
@@ -390,6 +395,7 @@ target_link_libraries(gnss_fault_injector_self_test
 )
 
 target_link_libraries(rtk_fixed_lag_backend
+  loop_closure
   ${catkin_LIBRARIES}
   gtsam
   ${GTSAM_UNSTABLE_LIBRARY}

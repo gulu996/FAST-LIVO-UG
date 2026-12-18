@@ -1920,6 +1920,7 @@ void LIVMapper::initializeSubscribersAndPublishers(ros::NodeHandle &nh, image_tr
                         raw_backend_body_frame_id_);
   pubLioDiagnostics = nh.advertise<diagnostic_msgs::DiagnosticArray>(
       raw_backend_odom_topic_ + "/diagnostics", 100);
+  pubBackendCloud = nh.advertise<sensor_msgs::PointCloud2>("/backend/livo_cloud_body", 3);
   pubRawBackendOdom =
       nh.advertise<nav_msgs::Odometry>(raw_backend_odom_topic_, 100);
   if (fullstate_shadow_enable_)
@@ -1948,7 +1949,7 @@ void LIVMapper::initializeSubscribersAndPublishers(ros::NodeHandle &nh, image_tr
            lidar_en, static_cast<int>(imu_en), img_en);
 }
 
-bool LIVMapper::publishRawBackendOdometry()
+bool LIVMapper::publishRawBackendOdometry(bool committed_scan)
 {
   nav_msgs::Odometry odometry;
   odometry.header.stamp.fromSec(LidarMeasures.last_lio_update_time);
@@ -1968,10 +1969,11 @@ bool LIVMapper::publishRawBackendOdometry()
   // but never expose a working query to the independent fixed-lag backend.
   if (imu_working_.active())
   {
+    pending_backend_scan_ = committed_scan;
     pending_raw_backend_odom_.reset(new nav_msgs::Odometry(odometry));
     return false;
   }
-  return publishRawBackendOdometryMessage(odometry);
+  return publishRawBackendOdometryMessage(odometry, committed_scan);
 }
 
 void LIVMapper::finishRawBackendOdometry(bool committed)
@@ -1979,10 +1981,10 @@ void LIVMapper::finishRawBackendOdometry(bool committed)
   if (imu_working_.active())
     throw std::logic_error("backend odometry precedes frontend transaction finish");
   auto pending = std::move(pending_raw_backend_odom_);
-  if (committed && pending) publishRawBackendOdometryMessage(*pending);
+  if (committed && pending) publishRawBackendOdometryMessage(*pending, pending_backend_scan_);
 }
 
-bool LIVMapper::publishRawBackendOdometryMessage(const nav_msgs::Odometry &odometry)
+bool LIVMapper::publishRawBackendOdometryMessage(const nav_msgs::Odometry &odometry, bool committed_scan)
 {
   ++raw_backend_odom_attempted_;
   const std::int64_t stamp_ns =
@@ -2007,6 +2009,23 @@ bool LIVMapper::publishRawBackendOdometryMessage(const nav_msgs::Odometry &odome
   last_raw_backend_odom_stamp_ns_ = stamp_ns;
   pubRawBackendOdom.publish(odometry);
   ++raw_backend_odom_published_;
+  // The scan buffer still belongs to this transaction. Never send it on VIO,
+  // rejected scans, rollbacks or suppressed duplicate odometry stamps.
+  if (committed_scan && !lio_hold_active_ && pubBackendCloud.getNumSubscribers() > 0)
+  {
+    pcl::PointCloud<pcl::PointXYZ> body;
+    body.reserve(feats_down_body->size());
+    for (const auto &p : *feats_down_body)
+    {
+      const V3D q = extR * V3D(p.x, p.y, p.z) + extT;
+      body.push_back(pcl::PointXYZ(q.x(), q.y(), q.z()));
+    }
+    sensor_msgs::PointCloud2 cloud;
+    pcl::toROSMsg(body, cloud);
+    cloud.header.stamp = odometry.header.stamp;
+    cloud.header.frame_id = "body";
+    pubBackendCloud.publish(cloud);
+  }
   return true;
 }
 
@@ -2727,7 +2746,7 @@ void LIVMapper::handleLIO()
   _pv_list = voxelmap_manager->pv_list_;
   snapStateForDeterminism(_state);
   voxelmap_manager->state_ = _state;
-  if (!lio_hold_active_) publishRawBackendOdometry();
+  if (!lio_hold_active_) publishRawBackendOdometry(voxelmap_manager->getLastLioDiagnostics().commit);
 
   double t2 = omp_get_wtime();
 

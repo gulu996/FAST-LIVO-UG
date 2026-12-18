@@ -272,6 +272,7 @@ uav:
   gravity_align_en: true
 
 rtk_backend:
+  graph_mode: "fixed_lag"  # 默认定滞后，global_isam2 保留全程节点供回环优化
   # 1 s 入图间隔与 15 m 对齐基线由后加载的 rtk_fixed_lag_backend_mid360.yaml 设置。
   # GNSS 模式按实际边时长积分方差，标准差单位 m/√s、rad/√s。
   # 关闭后恢复旧版逐边固定噪声；纯 UWB 始终沿用原模型。
@@ -484,3 +485,23 @@ aruco_landmarks:
             translation: [0.28, -0.18, 0.0]
             rotation_rpy_deg: [0.0, 0.0, 0.0]
     
+
+# 回环仅用于全量图。关闭时不订阅点云、不创建后台线程。
+loop_closure:
+  enable: false
+  voxel_m: 0.35                  # 子图与关键帧体素边长（米）
+  max_points: 2500               # 每帧保存上限，含描述子约 45 kB
+  min_time_separation_s: 30.0    # 两帧最小时间间隔（秒）
+  min_travel_distance_m: 30.0    # 两帧间最小累计原始里程（米）
+  search_radius_m: 15.0          # 三维近邻半径（米）
+  min_similarity: 0.55           # 极坐标描述子最小余弦相似度
+  submap_half_window: 5          # 目标附近每侧至多选取的历史帧数
+  inlier_dist_m: 0.50            # 有效法线对应点最大欧氏距离（米）
+  max_fitness_score: 0.25        # 内点欧氏距离 RMSE 上限（米）
+  min_inlier_ratio: 0.60         # 有效内点数除以当前点数
+  min_normal_ratio: 0.04         # 点面平移信息最小特征值除以内点数下限
+  min_loop_interval_keyframes: 20 # 两次接受间的点云关键帧间隔
+  max_correction_m: 4.0          # 相对位姿与先验的平移差上限（米）
+  max_rotation_deg: 25.0         # 相对位姿与先验的转角差上限（度）
+  loop_rot_sigma: 0.035          # Cauchy 回环因子旋转标准差（弧度）
+  loop_trans_sigma: 0.20         # Cauchy 回环因子平移标准差（米）

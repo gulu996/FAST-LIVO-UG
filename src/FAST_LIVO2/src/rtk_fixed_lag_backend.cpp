@@ -202,7 +202,7 @@ RtkFixedLagBackend::RtkFixedLagBackend(ros::NodeHandle &nh) {
   gnss_factor_enabled_ = fusion_policy.componentEnabled(true);
   loadParameters(nh);
   config_.enable = config_.enable &&
-                   (gnss_factor_enabled_ || config_.uwb_factor_backend_en);
+                   (gnss_factor_enabled_ || config_.uwb_factor_backend_en || config_.loop.enable);
   if (!config_.enable) {
     if (config_.uwb_diagnostics_en) {
       initializeResultFiles();
@@ -303,6 +303,11 @@ RtkFixedLagBackend::~RtkFixedLagBackend() {
   FileBatch batch;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    if (loops_) {
+      loops_->stop();
+      applyLoops();  // Final only. No historical online publication on drain.
+      queueTextEvent("LOOP_SUMMARY", "factors=" + std::to_string(loop_factors_));
+    }
     const std::size_t prefinal_graph = pending_factor_gnss_.size();
     const std::size_t prefinal_alignment = pending_alignment_gnss_.size();
     const std::size_t prefinal_status = pending_status_.size();
@@ -412,6 +417,33 @@ RtkFixedLagBackend::~RtkFixedLagBackend() {
 void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
   ros::NodeHandle params(nh, "rtk_backend");
   params.param("enable", config_.enable, config_.enable);
+  params.param("graph_mode", config_.graph_mode, config_.graph_mode);
+  ros::NodeHandle loop(nh, "loop_closure");
+  auto &o = config_.loop;
+  loop.param("enable", o.enable, false);
+  if (config_.graph_mode != "fixed_lag" && config_.graph_mode != "global_isam2")
+    throw std::invalid_argument("unknown rtk_backend/graph_mode");
+  if (o.enable) {
+    if (config_.graph_mode != "global_isam2")
+      throw std::invalid_argument("loop_closure requires global_isam2");
+    loop.param("voxel_m", o.voxel_m, o.voxel_m);
+    loop.param("max_points", o.max_points, o.max_points);
+    loop.param("min_time_separation_s", o.min_time_separation_s, o.min_time_separation_s);
+    loop.param("min_travel_distance_m", o.min_travel_distance_m, o.min_travel_distance_m);
+    loop.param("search_radius_m", o.search_radius_m, o.search_radius_m);
+    loop.param("min_similarity", o.min_similarity, o.min_similarity);
+    loop.param("submap_half_window", o.submap_half_window, o.submap_half_window);
+    loop.param("inlier_dist_m", o.inlier_dist_m, o.inlier_dist_m);
+    loop.param("max_fitness_score", o.max_fitness_score, o.max_fitness_score);
+    loop.param("min_inlier_ratio", o.min_inlier_ratio, o.min_inlier_ratio);
+    loop.param("min_normal_ratio", o.min_normal_ratio, o.min_normal_ratio);
+    loop.param("min_loop_interval_keyframes", o.min_loop_interval_keyframes, o.min_loop_interval_keyframes);
+    loop.param("max_correction_m", o.max_correction_m, o.max_correction_m);
+    loop.param("max_rotation_deg", o.max_rotation_deg, o.max_rotation_deg);
+    loop.param("loop_rot_sigma", o.loop_rot_sigma, o.loop_rot_sigma);
+    loop.param("loop_trans_sigma", o.loop_trans_sigma, o.loop_trans_sigma);
+    o.validate();
+  }
   params.param("accept_rtk_fixed", config_.accept_rtk_fixed,
                config_.accept_rtk_fixed);
   params.param("accept_rtk_float", config_.accept_rtk_float,
@@ -868,6 +900,12 @@ void RtkFixedLagBackend::validateParameters() const {
 }
 
 void RtkFixedLagBackend::setupRos(ros::NodeHandle &nh) {
+  if (config_.loop.enable) {
+    loops_.reset(new LoopClosure(config_.loop, config_.save_results
+        ? config_.output_directory + "/loop_closures.csv" : ""));
+    cloud_subscriber_ = nh.subscribe("/backend/livo_cloud_body", 10,
+                                     &RtkFixedLagBackend::cloudCallback, this);
+  }
   if ((config_.uwb_factor_backend_en && config_.uwb_adaptive_noise_en) ||
       (gnss_factor_enabled_ && config_.gnss_degraded_floor_scale < 1.0))
     lio_diagnostics_subscriber_ = nh.subscribe(config_.raw_odom_topic + "/diagnostics", 100,
@@ -956,15 +994,17 @@ void RtkFixedLagBackend::initializeResultFiles() {
   if (config_.save_results) {
     raw_online_stream_
         << "# frame_id=odom columns=timestamp tx ty tz qx qy qz qw\n";
-    optimized_online_stream_
-        << "# frame_id=map/ENU columns=timestamp tx ty tz qx qy qz qw; "
-           "saved_reference=body+R_body*result_pose_lever_arm_body_m; "
-           "repeated timestamps may represent a later optimization of the "
-           "current node\n";
-    optimized_final_stream_
-        << "# frame_id=map/ENU columns=timestamp tx ty tz qx qy qz qw; "
-           "saved_reference=body+R_body*result_pose_lever_arm_body_m; "
-           "final fixed-lag timestamps are strictly increasing and unique\n";
+    const bool global = config_.graph_mode == "global_isam2";
+    const std::string header = std::string("# frame_id=") +
+        (global && !gnss_factor_enabled_ ? config_.frame_id : "map/ENU") +
+        " columns=timestamp tx ty tz qx qy qz qw; "
+        "saved_reference=body+R_body*result_pose_lever_arm_body_m; ";
+    optimized_online_stream_ << header << (global
+        ? "causal poses, unique timestamps, no historical revisions\n"
+        : "repeated timestamps may represent a later optimization of the current node\n");
+    optimized_final_stream_ << header << (global
+        ? "final global ISAM2 estimate at shutdown\n"
+        : "final fixed-lag timestamps are strictly increasing and unique\n");
     gnss_stream_
         << "# frame_id=map/ENU columns=timestamp x_m y_m z_m 0 0 0 1; "
            "unit quaternion is a placeholder because GNSS supplies no "
@@ -1233,6 +1273,65 @@ bool RtkFixedLagBackend::lioDegradedAt(const ros::Time &stamp) const {
   return it->second && (stamp - it->first).toSec() <= 0.5;
 }
 
+gtsam::Pose3 RtkFixedLagBackend::graphPose(gtsam::Key key) const {
+  return isam2_ ? isam2_->calculateEstimate<gtsam::Pose3>(key)
+                : smoother_->calculateEstimate<gtsam::Pose3>(key);
+}
+
+gtsam::Matrix RtkFixedLagBackend::graphCovariance(gtsam::Key key) const {
+  return isam2_ ? isam2_->marginalCovariance(key) : smoother_->marginalCovariance(key);
+}
+
+void RtkFixedLagBackend::cloudCallback(const sensor_msgs::PointCloud2ConstPtr &cloud) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (backend_halted_ || !loops_ || cloud->header.frame_id != "body" ||
+      cloud->header.stamp.isZero() || cloud->data.size() > 4*1024*1024) return;
+  clouds_.push_back(cloud);
+  if (clouds_.size() > 10) clouds_.pop_front();
+  pairClouds();
+}
+
+void RtkFixedLagBackend::pairClouds() {
+  while (!clouds_.empty() && !raw_odom_buffer_.empty()) {
+    const auto cloud = clouds_.front();
+    const auto stamp = cloud->header.stamp;
+    if (stamp > raw_odom_buffer_.back().stamp) break;
+    clouds_.pop_front();
+    if (!initialized_ || keyframes_.empty()) continue;
+    // Require the exact committed raw sample. A GNSS or VIO node can fall
+    // between scans: transport the cloud by the measured raw relative pose.
+    const auto raw = std::lower_bound(raw_odom_buffer_.begin(),raw_odom_buffer_.end(),stamp,
+        [](const RawOdomSample &r, const ros::Time &s){ return r.stamp < s; });
+    if (raw == raw_odom_buffer_.end() || raw->stamp != stamp) continue;
+    const auto k = std::find_if(keyframes_.rbegin(),keyframes_.rend(),
+        [&](const Keyframe &f){ return f.stamp <= stamp; });
+    if (k == keyframes_.rend() || k->stamp <= last_cloud_key_stamp_ ||
+        (stamp - k->stamp).toSec() > config_.max_raw_odom_interpolation_gap_s) continue;
+    if (loops_->submit({k->key, k->stamp.toSec(), k->travel,
+          Eigen::Isometry3d(graphPose(k->key).matrix()),
+          Eigen::Isometry3d(k->raw_pose.between(raw->pose).matrix()),cloud}))
+      last_cloud_key_stamp_ = k->stamp;
+  }
+}
+
+void RtkFixedLagBackend::applyLoops() {
+  if (!isam2_ || backend_halted_) return;
+  for (const auto &edge : loops_->takeEdges()) {
+    gtsam::Vector6 sigma;
+    sigma.head<3>().setConstant(config_.loop.loop_rot_sigma);
+    sigma.tail<3>().setConstant(config_.loop.loop_trans_sigma);
+    const auto noise = gtsam::noiseModel::Robust::Create(
+        gtsam::noiseModel::mEstimator::Cauchy::Create(2.0),
+        gtsam::noiseModel::Diagonal::Sigmas(sigma));
+    gtsam::NonlinearFactorGraph factors;
+    factors.add(gtsam::BetweenFactor<gtsam::Pose3>(edge.old_key, edge.current_key,
+        gtsam::Pose3(edge.old_from_current.matrix()),noise));
+    if (!updateSmoother(factors, {}, {})) return;
+    ++loop_factors_;
+    refreshEstimateAndPublish(false);
+  }
+}
+
 void RtkFixedLagBackend::rawOdomCallback(
     const nav_msgs::OdometryConstPtr &message) {
   std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1263,6 +1362,7 @@ void RtkFixedLagBackend::rawOdomCallback(
     last_raw_odom_stamp_ns_ = stamp_ns;
     ++raw_odom_published_;
     newest_sensor_stamp_ = std::max(newest_sensor_stamp_, sample.stamp);
+    if (loops_) applyLoops();
     raw_odom_buffer_.push_back(sample);
     queueRawPose(sample);
 
@@ -1272,11 +1372,12 @@ void RtkFixedLagBackend::rawOdomCallback(
       processPendingGnss();
       processPendingUwb();
       maybeAddKeyframe(sample);
+      if (loops_) pairClouds();
       // One causal output per raw stamp, including the calibration period.
       // Never replay past poses or publish a delayed range as a new pose.
       if (config_.uwb_align && config_.enable && !backend_halted_) {
         const auto &last = keyframes_.back();
-        publishOnlinePose(sample.stamp, uwb_factor_count_ == 0 ? sample.pose :
+        publishOnlinePose(sample.stamp, uwb_factor_count_ == 0 && !loop_factors_ ? sample.pose :
             last.optimized_pose.compose(last.raw_pose.between(sample.pose)));
       }
     }
@@ -2031,8 +2132,13 @@ void RtkFixedLagBackend::appendGravityConsistencyFactor(
 bool RtkFixedLagBackend::initializeGraph(const RawOdomSample &sample) {
   gtsam::ISAM2Params parameters;
   parameters.findUnusedFactorSlots = true;
-  smoother_.reset(
-      new gtsam::IncrementalFixedLagSmoother(config_.lag_seconds, parameters));
+  if (config_.graph_mode == "global_isam2") {
+    parameters.relinearizeSkip = 1;
+    parameters.relinearizeThreshold = 0.01;
+    isam2_.reset(new gtsam::ISAM2(parameters));
+  } else {
+    smoother_.reset(new gtsam::IncrementalFixedLagSmoother(config_.lag_seconds, parameters));
+  }
 
   const gtsam::Key key = gtsam::Symbol('x', next_keyframe_id_);
   const gtsam::Pose3 map_pose = initial_map_to_odom_.compose(sample.pose);
@@ -2061,6 +2167,7 @@ bool RtkFixedLagBackend::initializeGraph(const RawOdomSample &sample) {
   timestamps[key] = sample.stamp.toSec();
   if (!updateSmoother(factors, values, timestamps)) {
     smoother_.reset();
+    isam2_.reset();
     return false;
   }
 
@@ -2089,7 +2196,8 @@ bool RtkFixedLagBackend::initializeGraph(const RawOdomSample &sample) {
 
 gtsam::Vector6 RtkFixedLagBackend::livoProcessSigmas(double dt) const {
   gtsam::Vector6 sigmas;
-  if (gnss_factor_enabled_ && config_.livo_continuous_time_noise_en) {
+  if ((gnss_factor_enabled_ || !config_.uwb_factor_backend_en) &&
+      config_.livo_continuous_time_noise_en) {
     // Integrate white process variance over the actual edge duration. Bound
     // near-coincident stamps to avoid ill-conditioned information matrices.
     const double root_dt = std::sqrt(std::max(1e-6, dt));
@@ -2144,7 +2252,8 @@ bool RtkFixedLagBackend::createGraphNode(const RawOdomSample &sample,
   if (!updateSmoother(factors, values, timestamps)) return false;
 
   keyframes_.push_back(Keyframe{next_keyframe_id_, key, sample.stamp,
-                                sample.pose, initial, trigger != "motion"});
+                                sample.pose, initial, trigger != "motion",
+                                previous.travel + relative.translation().norm()});
   ++next_keyframe_id_;
   ++total_nodes_created_;
   ++livo_factor_count_;
@@ -2244,7 +2353,7 @@ void RtkFixedLagBackend::processPendingGnss() {
     interpolation_gap_max_s_ =
         std::max(interpolation_gap_max_s_, interpolation_gap_s);
 
-    if (!initialized_ || keyframes_.empty() || !smoother_) {
+    if (!initialized_ || keyframes_.empty() || !solverReady()) {
       rejectGnss(kNoActiveGraphState, 0.0, 0.0,
                  &measurement->stamp);
       last_processed_gnss_stamp_ns_ = stampNanoseconds(measurement->stamp);
@@ -2375,7 +2484,7 @@ bool RtkFixedLagBackend::addGnssFactor(
 
   gtsam::Pose3 pose = keyframe.optimized_pose;
   try {
-    pose = smoother_->calculateEstimate<gtsam::Pose3>(keyframe.key);
+    pose = graphPose(keyframe.key);
   } catch (const std::exception &) {
     rejectGnss(kNoActiveGraphState, 0.0, 0.0, &measurement.stamp);
     return false;
@@ -2387,7 +2496,7 @@ bool RtkFixedLagBackend::addGnssFactor(
   const gtsam::Vector3 residual = measurement.position - predicted;
   const double residual_m = residual.norm();
   gtsam::Matrix3 innovation_covariance =
-      antenna_jacobian * smoother_->marginalCovariance(keyframe.key) *
+      antenna_jacobian * graphCovariance(keyframe.key) *
       antenna_jacobian.transpose();
   innovation_covariance.diagonal() +=
       effective_measurement.sigmas.array().square().matrix();
@@ -2620,7 +2729,7 @@ void RtkFixedLagBackend::processPendingUwb() {
       continue;
     }
 
-    if (!initialized_ || keyframes_.empty() || !smoother_) {
+    if (!initialized_ || keyframes_.empty() || !solverReady()) {
       rejectUwb(kNoActiveGraphState, &(*measurement));
       measurement = pending_uwb_.erase(measurement);
       continue;
@@ -2688,7 +2797,7 @@ bool RtkFixedLagBackend::addUwbFactor(
 
   gtsam::Pose3 pose;
   try {
-    pose = smoother_->calculateEstimate<gtsam::Pose3>(keyframe.key);
+    pose = graphPose(keyframe.key);
   } catch (const std::exception &) {
     rejectUwb(kNoActiveGraphState, &measurement, 0.0, 0.0, 0.0,
               last_uwb_association_dt_s_, keyframe.id);
@@ -2713,7 +2822,7 @@ bool RtkFixedLagBackend::addUwbFactor(
   double innovation_variance = 0.0;
   try {
     const gtsam::Matrix covariance =
-        smoother_->marginalCovariance(keyframe.key);
+        graphCovariance(keyframe.key);
     innovation_variance =
         (jacobian * covariance * jacobian.transpose())(0, 0) +
         config_.uwb_range_sigma_m * config_.uwb_range_sigma_m;
@@ -2863,12 +2972,13 @@ void RtkFixedLagBackend::commitMarginalizedArchives(
 bool RtkFixedLagBackend::updateSmoother(
     const gtsam::NonlinearFactorGraph &factors, const gtsam::Values &values,
     const gtsam::FixedLagSmoother::KeyTimestampMap &timestamps) {
-  if (!smoother_ || backend_halted_) return false;
+  if (!solverReady() || backend_halted_) return false;
   const std::vector<ArchiveRecord> candidates =
       collectMarginalizationCandidates(timestamps);
   const auto start = std::chrono::steady_clock::now();
   try {
-    smoother_->update(factors, values, timestamps);
+    if (isam2_) isam2_->update(factors, values);
+    else smoother_->update(factors, values, timestamps);
     const auto end = std::chrono::steady_clock::now();
     optimization_time_ms_ =
         std::chrono::duration<double, std::milli>(end - start).count();
@@ -2893,9 +3003,9 @@ bool RtkFixedLagBackend::updateSmoother(
 }
 
 void RtkFixedLagBackend::archiveActiveStates() {
-  if (!initialized_ || !smoother_) return;
+  if (!initialized_ || !solverReady()) return;
   try {
-    const gtsam::Values estimate = smoother_->calculateEstimate();
+    const auto estimate = isam2_ ? isam2_->calculateBestEstimate() : smoother_->calculateEstimate();
     for (const Keyframe &keyframe : keyframes_) {
       if (finalized_keys_.count(keyframe.key) != 0 ||
           !estimate.exists(keyframe.key)) {
@@ -2910,8 +3020,7 @@ void RtkFixedLagBackend::archiveActiveStates() {
   }
 }
 
-void RtkFixedLagBackend::refreshEstimateAndPublish(bool publish_current) {
-  if (!initialized_ || !smoother_) return;
+void RtkFixedLagBackend::refreshFixedLag() {
   const gtsam::FixedLagSmoother::KeyTimestampMap &timestamps =
       smoother_->timestamps();
   keyframes_.erase(
@@ -2961,22 +3070,44 @@ void RtkFixedLagBackend::refreshEstimateAndPublish(bool publish_current) {
                      << " active=" << keyframes_.size()
                      << " limit=" << config_.max_active_states);
   }
+}
+
+void RtkFixedLagBackend::refreshEstimateAndPublish(bool publish_current) {
+  if (!initialized_ || !solverReady()) return;
+  if (isam2_) {
+    // Append-only graph: avoid scanning the complete history on every node.
+    auto &last = keyframes_.back();
+    last.optimized_pose = graphPose(last.key);
+    active_factors_ = isam2_->getFactorsUnsafe().size();
+    active_livo_factors_ = livo_factor_count_;
+    active_gravity_factors_ = gravity_factor_count_;
+    active_gnss_factors_ = gnss_factor_count_;
+    active_uwb_factors_ = uwb_factor_count_;
+    max_active_states_observed_ = keyframes_.size();
+    if (config_.uwb_factor_backend_en && publish_current)
+      updateUwbGeometryDiagnostics(isam2_->calculateEstimate());
+  } else {
+    refreshFixedLag();
+    if (keyframes_.empty()) return;
+  }
   if (!publish_current || !config_.enable) return;
 
   const Keyframe &current = keyframes_.back();
   if (!config_.uwb_align) publishOnlinePose(current.stamp, current.optimized_pose);
-  nav_msgs::Path path;
-  path.header.stamp = current.stamp;
-  path.header.frame_id = config_.frame_id;
-  path.poses.reserve(keyframes_.size());
-  for (const Keyframe &keyframe : keyframes_) {
-    geometry_msgs::PoseStamped pose;
-    pose.header.stamp = keyframe.stamp;
-    pose.header.frame_id = config_.frame_id;
-    pose.pose = poseToMessage(keyframe.optimized_pose);
-    path.poses.push_back(pose);
+  if (!isam2_ || optimized_path_publisher_.getNumSubscribers()) {
+    nav_msgs::Path path;
+    path.header.stamp = current.stamp;
+    path.header.frame_id = config_.frame_id;
+    path.poses.reserve(keyframes_.size());
+    for (const Keyframe &keyframe : keyframes_) {
+      geometry_msgs::PoseStamped pose;
+      pose.header.stamp = keyframe.stamp;
+      pose.header.frame_id = config_.frame_id;
+      pose.pose = poseToMessage(isam2_ ? graphPose(keyframe.key) : keyframe.optimized_pose);
+      path.poses.push_back(pose);
+    }
+    optimized_path_publisher_.publish(path);
   }
-  optimized_path_publisher_.publish(path);
 
   const gtsam::Pose3 map_to_odom = current.optimized_pose.compose(current.raw_pose.inverse());
   const geometry_msgs::Pose map_to_odom_pose = poseToMessage(map_to_odom);
@@ -3015,8 +3146,9 @@ void RtkFixedLagBackend::updateUwbGeometryDiagnostics(
     const gtsam::Values &estimate) {
   gtsam::Matrix3 geometry = gtsam::Matrix3::Zero();
   std::set<int> active_anchor_ids;
-  if (smoother_) {
-    for (const auto &factor : smoother_->getFactors()) {
+  if (solverReady()) {
+    const auto &factors = isam2_ ? isam2_->getFactorsUnsafe() : smoother_->getFactors();
+    for (const auto &factor : factors) {
       const auto range_factor =
           boost::dynamic_pointer_cast<UwbRangeFactor>(factor);
       if (!range_factor || range_factor->keys().empty()) continue;
@@ -3489,6 +3621,10 @@ void RtkFixedLagBackend::queueRawPose(const RawOdomSample &sample) {
 
 void RtkFixedLagBackend::publishOnlinePose(const ros::Time &stamp,
                                            const gtsam::Pose3 &pose) {
+  if (isam2_) {
+    if (stamp <= last_online_stamp_) return;
+    last_online_stamp_ = stamp;
+  }
   nav_msgs::Odometry optimized;
   optimized.header.stamp = stamp;
   optimized.header.frame_id = config_.frame_id;
