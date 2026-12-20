@@ -489,6 +489,8 @@ void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
                config_.livo_rotation_sigma_per_sqrt_s_rad,
                config_.livo_rotation_sigma_per_sqrt_s_rad);
   params.param("gnss_adaptive_floor_en", config_.gnss_adaptive_floor_en, false);
+  params.param("gnss_correlated_bias_guard_en", config_.gnss_correlated_bias_guard_en, false);
+  params.param("gnss_bias_reset_gap_s", config_.gnss_bias_reset_gap_s, config_.gnss_bias_reset_gap_s);
   params.param("gnss_multipath_sigma_xy_m",
                config_.gnss_multipath_sigma_xy_m, config_.gnss_multipath_sigma_xy_m);
   params.param("gnss_multipath_sigma_z_m",
@@ -824,6 +826,10 @@ void RtkFixedLagBackend::validateParameters() const {
       if (!std::isfinite(value) || value < 0.0)
         throw std::invalid_argument("GNSS floors must be finite and nonnegative");
     }
+    if (config_.gnss_correlated_bias_guard_en &&
+        (!config_.livo_continuous_time_noise_en || !std::isfinite(config_.gnss_bias_reset_gap_s) ||
+         config_.gnss_bias_reset_gap_s <= config_.gnss_node_min_interval_s))
+      throw std::invalid_argument("GNSS bias guard needs continuous noise and reset gap > factor interval");
     if (config_.gnss_adaptive_floor_en &&
         (config_.gnss_multipath_sigma_xy_m < 0.10 || config_.gnss_multipath_sigma_z_m < 0.16 ||
          !std::isfinite(config_.prior_roll_pitch_sigma_rad)))
@@ -912,7 +918,8 @@ void RtkFixedLagBackend::setupRos(ros::NodeHandle &nh) {
                                      &RtkFixedLagBackend::cloudCallback, this);
   }
   if ((config_.uwb_factor_backend_en && config_.uwb_adaptive_noise_en) ||
-      (gnss_factor_enabled_ && config_.gnss_degraded_floor_scale < 1.0))
+      (gnss_factor_enabled_ && (config_.gnss_degraded_floor_scale < 1.0 ||
+                                config_.gnss_correlated_bias_guard_en)))
     lio_diagnostics_subscriber_ = nh.subscribe(config_.raw_odom_topic + "/diagnostics", 100,
         &RtkFixedLagBackend::lioDiagnosticsCallback, this);
   raw_odom_subscriber_ = nh.subscribe(config_.raw_odom_topic, 500,
@@ -2496,6 +2503,56 @@ void RtkFixedLagBackend::finalizePendingGraphGnss() {
   }
 }
 
+double RtkFixedLagBackend::biasSigmaScale(
+    GnssBiasState &state, const GnssMeasurement &fix, const AlignmentPair &sample,
+    const gtsam::Rot3 &rotation, const gtsam::Vector3 &residual, double gap,
+    double &step_score) const {
+  if (fix.raw_quality != fast_livo::GnssStatus::RTK_FIXED || lioDegradedAt(fix.stamp)) {
+    state = {};
+    return 1.0;
+  }
+  if (gap >= config_.gnss_bias_reset_gap_s) state = {};
+
+  // Test relative antenna motion, not the map origin. The common multipath
+  // component cancels under H0. Include both receiver errors and an isotropic
+  // bound for the angular random walk projected over this displacement.
+  const auto sigma = clampGnssSigmas(fix.sigmas, fix.recovery_sigma_scale);
+  const double magnitude = residual.cwiseQuotient(gnssEffectiveSigmas(fix)).norm();
+  constexpr double enter = 11.345, leave = 7.815;  // chi-square(3), 99% / 95%
+  if (state.stable) {
+    const auto &a = state.anchor;
+    const auto q = livoProcessSigmas((sample.gnss_stamp_ns - a.gnss_stamp_ns) * 1e-9);
+    const gtsam::Vector3 dp = rotation.rotate(sample.odom_position - a.odom_position);
+    const gtsam::Vector3 step = sample.enu_position - a.enu_position - dp;
+    const double process = q[3]*q[3] + dp.squaredNorm()*q[0]*q[0];
+    step_score = (step.array().square() /
+                  (state.sigma.array().square() + sigma.array().square() + process)).sum();
+
+    // Freeze the last stable reference while testing a change. Require three
+    // coherent epochs, with no rapid convergence during confirmation.
+    const bool active = state.run >= 3;
+    if (state.stable >= 5 && step_score > (active ? leave : enter) &&
+        magnitude > (active ? 0.5 : 1.0) && residual.dot(step) > 0 &&
+        (!state.run || residual.dot(state.direction) > 0.5 * residual.norm()) &&
+        (state.run != 2 || magnitude >= 0.8 * state.onset)) {
+      if (!state.run) {
+        state.direction = residual.normalized();
+        state.onset = magnitude;
+      }
+      if (++state.run < 3) return 1.0;
+      // Sum 1/(n*(n+1)) <= 1: after confirmation the whole correlated
+      // run adds at most one independent fix's worth of nominal information.
+      const double n = state.run - 2;
+      return std::sqrt(n * (n + 1));
+    }
+  }
+  state.stable = magnitude < 1.0 && step_score <= enter ? std::min(5, state.stable + 1) : 0;
+  state.run = 0;
+  state.anchor = sample;
+  state.sigma = sigma;
+  return 1.0;
+}
+
 bool RtkFixedLagBackend::addGnssFactor(
     const GnssMeasurement &measurement, const Keyframe &keyframe) {
   const std::int64_t measurement_stamp_ns =
@@ -2538,14 +2595,15 @@ bool RtkFixedLagBackend::addGnssFactor(
   AlignmentPair sample;
   double floor_scale = 1.0;
   const bool fixed = measurement.raw_quality == fast_livo::GnssStatus::RTK_FIXED;
+  if (fixed && (config_.gnss_adaptive_floor_en || config_.gnss_correlated_bias_guard_en))
+    sample = {keyframe.raw_pose.transformFrom(config_.antenna_lever_arm_body_m),
+              measurement.position, measurement_stamp_ns};
   if (config_.gnss_adaptive_floor_en) {
     if (!fixed || accepted_factor_gap_s > 2 * std::max(1.0, config_.gnss_node_min_interval_s)) {
       accepted_fixes_.clear();
       last_floor_scale_ = 1.0;
     }
     if (fixed) {
-      sample = {keyframe.raw_pose.transformFrom(config_.antenna_lever_arm_body_m),
-                measurement.position, measurement_stamp_ns};
       floor_scale = adaptiveFloorScale(sample, pose.rotation().compose(keyframe.raw_pose.rotation().inverse()));
     }
   }
@@ -2589,6 +2647,18 @@ bool RtkFixedLagBackend::addGnssFactor(
     return false;
   }
 
+  // Evaluate the original gates first. Commit detector state only if the
+  // optimizer accepts the factor. Never inflate R in the NIS denominator.
+  auto next_bias = gnss_bias_;
+  double step_score = 0.0, bias_scale = 1.0;
+  if (config_.gnss_correlated_bias_guard_en) {
+    auto fix = measurement;
+    fix.recovery_sigma_scale = effective_measurement.recovery_sigma_scale;
+    bias_scale = biasSigmaScale(next_bias, fix, sample,
+        pose.rotation().compose(keyframe.raw_pose.rotation().inverse()),
+        residual, accepted_factor_gap_s, step_score);
+    effective_measurement.sigmas *= bias_scale;
+  }
   gtsam::SharedNoiseModel noise =
       gtsam::noiseModel::Diagonal::Sigmas(effective_measurement.sigmas);
   if (config_.robust_kernel == "huber") {
@@ -2607,7 +2677,17 @@ bool RtkFixedLagBackend::addGnssFactor(
     return false;
   }
 
-  if (config_.gnss_adaptive_floor_en && fixed) {
+  if (config_.gnss_correlated_bias_guard_en) {
+    gnss_bias_ = next_bias;
+    std::ostringstream audit;
+    audit << std::setprecision(15) << "stamp=" << measurement.stamp.toSec()
+          << " gap_s=" << accepted_factor_gap_s << " residual_enu=[" << residual.transpose()
+          << "] step_score=" << step_score << " stable=" << next_bias.stable
+          << " run=" << next_bias.run << " degraded=" << lioDegradedAt(measurement.stamp)
+          << " sigma_scale=" << bias_scale;
+    queueTextEvent(bias_scale > 1.0 ? "GNSS_CORRELATED_BIAS" : "GNSS_BIAS_AUDIT", audit.str());
+  }
+  if (config_.gnss_adaptive_floor_en && fixed && !next_bias.run) {
     accepted_fixes_.push_back(sample);
     if (accepted_fixes_.size() > 180) accepted_fixes_.pop_front();
     last_floor_scale_ = floor_scale;

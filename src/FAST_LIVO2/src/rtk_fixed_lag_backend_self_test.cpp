@@ -525,6 +525,73 @@ struct RtkFixedLagBackendSelfTestAccess {
     backend.initialized_ = true;
   }
 
+  static void runGnssBiasChecks() {
+    auto check = [](bool ok, const char *message) {
+      if (!ok) throw std::runtime_error(message);
+    };
+    // Same straight motion, either the receiver jumps or LIVO drifts.
+    auto simulate = [&](bool guard, int gap, double drift, bool degraded, bool resume) {
+      RtkFixedLagBackend b;
+      auto &c = b.config_;
+      check(!c.gnss_correlated_bias_guard_en, "GNSS bias guard must be opt-in");
+      c.enable = c.save_results = c.save_text_log = false;
+      c.graph_mode = "global_isam2";
+      c.livo_continuous_time_noise_en = true;
+      c.gnss_correlated_bias_guard_en = guard;
+      c.gnss_multipath_sigma_xy_m = 0.25;
+      c.gnss_multipath_sigma_z_m = 0.40;
+      c.gnss_degraded_floor_scale = 0.8;
+      b.validateParameters();
+      RtkFixedLagBackend::GnssMeasurement fix;
+      fix.raw_quality = fast_livo::GnssStatus::RTK_FIXED;
+      fix.covariance_authoritative = true;
+      fix.sigmas = fix.reported_sigmas = gtsam::Vector3::Constant(0.03);
+      const int start = 30 + gap, end = start + 29;
+      int inflated = 0;
+      double error = 0;
+      for (int t = 1; t <= end + (resume ? 30 : drift ? 0 : 120); ++t) {
+        const double offset = drift * std::min(1.0, std::max(0.0, (t - 30.0) / gap));
+        fix.stamp = ros::Time(t, 0);
+        RtkFixedLagBackend::RawOdomSample raw{
+            fix.stamp, gtsam::Pose3(gtsam::Rot3(), gtsam::Point3(t + offset, 0, 0))};
+        check(t == 1 ? b.initializeGraph(raw) : b.createGraphNode(raw, "motion", nullptr),
+              "bias test graph insertion failed");
+        if (t <= 30 || (t >= start && (t <= end || resume))) {
+          if (degraded && t >= start) {
+            auto msg = boost::make_shared<diagnostic_msgs::DiagnosticArray>();
+            msg->header.stamp = fix.stamp;
+            msg->status.resize(1);
+            auto &status = msg->status.front();
+            status.name = "fast_livo/lio_degeneracy";
+            status.values.resize(1);
+            status.values.front().key = "is_degenerate";
+            status.values.front().value = "1";
+            b.lioDiagnosticsCallback(msg);
+          }
+          const bool biased = !drift && t >= start && t <= end;
+          fix.position = {t + (biased ? 0.45 : 0.0), 0, 0};
+          check(b.addGnssFactor(fix, b.keyframes_.back()), "unexpected Fixed rejection");
+          if (b.gnss_bias_.run >= 3) ++inflated;
+          if (t > end) check(!b.gnss_bias_.run, "bias latch survived clean RTK");
+        }
+        b.refreshEstimateAndPublish();
+        error = (b.graphPose(b.keyframes_.back().key).translation() - gtsam::Point3(t,0,0)).norm();
+      }
+      check(!b.backend_halted_ && inflated == (guard && !drift ? 28 : 0),
+            "bias confirmation, recovery or degradation bypass failed");
+      std::cout << "GNSS bias guard=" << guard << " gap=" << gap << " drift=" << drift
+                << " degraded=" << degraded << " resume=" << resume << " inflated=" << inflated
+                << " error_m=" << error << std::endl;
+      return error;
+    };
+    const double baseline = simulate(false, 10, 0, false, false);
+    check(baseline > 0.15 && simulate(true, 10, 0, false, false) < 0.4 * baseline,
+          "short-gap bias propagated through 120 s outage");
+    check(simulate(true, 180, 0.8, false, false) < 0.15, "long outage recovery suppressed");
+    check(simulate(true, 1, 0, false, true) < 0.05, "continuous bias did not clear");
+    check(simulate(true, 10, 0.45, true, false) < 0.20, "degraded LIO rescue suppressed");
+  }
+
   static void runGnssNoiseChecks() {
     auto check = [](bool ok, const char *message) {
       if (!ok) throw std::runtime_error(message);
@@ -1562,6 +1629,7 @@ int main() {
     testGnssQualityPolicy();
     testGnssWeightingAndRecoveryRamp();
     fast_livo_backend::RtkFixedLagBackendSelfTestAccess::runGnssNoiseChecks();
+    fast_livo_backend::RtkFixedLagBackendSelfTestAccess::runGnssBiasChecks();
     require(fast_livo_backend::RtkFixedLagBackendSelfTestAccess::
                 runGnssReacquisitionCheck(),
             "consistent Fixed reacquisition checks failed");

@@ -272,6 +272,10 @@ uav:
   gravity_align_en: true
 
 rtk_backend:
+  # 可选，需 livo_continuous_time_noise_en=true。5 个稳定 Fixed 后检测天线增量突变，
+  # 连续 3 次同向且未快速收敛才膨胀入图方差。原残差/NIS 门控不变，LIO 退化时解除。
+  gnss_correlated_bias_guard_en: false
+  gnss_bias_reset_gap_s: 30.0  # 秒，相邻已接受因子间隔达到此值时重新建基准，保护长断档纠漂
   graph_mode: "fixed_lag"  # 默认定滞后，global_isam2 保留全程节点供回环优化
   # 1 s 入图间隔与 15 m 对齐基线由后加载的 rtk_fixed_lag_backend_mid360.yaml 设置。
   # GNSS 模式按实际边时长积分方差，标准差单位 m/√s、rad/√s。

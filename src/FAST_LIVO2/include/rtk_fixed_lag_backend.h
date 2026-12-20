@@ -123,6 +123,8 @@ struct BackendConfig {
   double livo_translation_sigma_per_sqrt_s_m = 0.008;
   double livo_rotation_sigma_per_sqrt_s_rad = 0.0004;
   bool gnss_adaptive_floor_en = false;
+  bool gnss_correlated_bias_guard_en = false;
+  double gnss_bias_reset_gap_s = 30.0;
   double gnss_multipath_sigma_xy_m = 0.0;
   double gnss_multipath_sigma_z_m = 0.0;
   double gnss_degraded_floor_scale = 1.0;
@@ -456,6 +458,18 @@ class RtkFixedLagBackend {
   std::vector<AlignmentPair> alignment_pairs_;
   std::deque<AlignmentPair> accepted_fixes_;
   double last_floor_scale_ = 1.0;
+
+  struct GnssBiasState {
+    AlignmentPair anchor{gtsam::Point3::Zero(), gtsam::Point3::Zero(), -1};
+    gtsam::Vector3 sigma = gtsam::Vector3::Zero();
+    gtsam::Vector3 direction = gtsam::Vector3::Zero();
+    double onset = 0.0;
+    int stable = 0;
+    unsigned run = 0;
+  } gnss_bias_;
+  double biasSigmaScale(GnssBiasState &state, const GnssMeasurement &fix,
+                        const AlignmentPair &sample, const gtsam::Rot3 &rotation,
+                        const gtsam::Vector3 &residual, double gap, double &step_score) const;
   std::deque<Keyframe> keyframes_;
 
   std::unique_ptr<gtsam::IncrementalFixedLagSmoother> smoother_;
