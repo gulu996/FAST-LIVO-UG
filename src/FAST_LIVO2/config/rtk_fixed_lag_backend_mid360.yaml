@@ -106,10 +106,10 @@ loop_closure:
   search_radius_m: 15.0          # 三维近邻半径（米）
   min_similarity: 0.55           # 极坐标描述子最小余弦相似度
   submap_half_window: 5          # 目标附近每侧至多选取的历史帧数
-  inlier_dist_m: 0.50            # 有效法线对应点最大欧氏距离（米）
+  inlier_dist_m: 0.50            # 全部内点最大欧氏距离（米）
   max_fitness_score: 0.25        # 内点欧氏距离 RMSE 上限（米）
-  min_inlier_ratio: 0.60         # 有效内点数除以当前点数
-  min_normal_ratio: 0.04         # 点面平移信息最小特征值除以内点数下限
+  min_inlier_ratio: 0.60         # 欧氏内点数除以当前点数
+  min_normal_ratio: 0.04         # 点面平移信息最小特征值除以可靠平面票数下限
   min_loop_interval_keyframes: 20 # 两次接受间的点云关键帧间隔
   max_correction_m: 4.0          # 相对位姿与先验的平移差上限（米）
   max_rotation_deg: 25.0         # 相对位姿与先验的转角差上限（度）

@@ -31,30 +31,38 @@ struct Frame {
   double time, travel;
   Pose pose;
   Cloud points;
-  Eigen::Matrix<float, rings, sectors> grid;
+  using Grid = Eigen::Matrix<float, rings, sectors>;
+  Grid grid;
   Eigen::Matrix<float, rings, 1> signature;
   Eigen::Matrix3d level;
+
+  Grid polar(const Pose &origin_from_key) const {
+    Grid heights = Grid::Zero();
+    for (const auto &q : points) {
+      const Vec p = origin_from_key * q.getVector3fMap().cast<double>();
+      const int i = int(p.head<2>().norm() / 2.0);
+      if (i >= rings) continue;
+      const int j = int((std::atan2(p.y(), p.x()) + M_PI) * sectors / (2*M_PI)) % sectors;
+      heights(i,j) = std::max(heights(i,j), float(std::clamp(p.z()+3.0, 0.1, 12.0)));
+    }
+    heights.normalize();
+    return heights;
+  }
 
   void describe() {
     // Remove roll and pitch before searching cyclic sector shifts.
     const auto &r = pose.linear();
     level = Eigen::AngleAxisd(-std::atan2(r(1,0), r(0,0)), Vec::UnitZ()) * r;
-    grid.setZero();
-    for (const auto &q : points) {
-      const Vec p = level * q.getVector3fMap().cast<double>();
-      const int i = int(p.head<2>().norm() / 2.0);
-      if (i >= rings) continue;
-      const int j = int((std::atan2(p.y(), p.x()) + M_PI) * sectors / (2*M_PI)) % sectors;
-      grid(i,j) = std::max(grid(i,j), float(std::clamp(p.z()+3.0, 0.1, 12.0)));
-    }
+    grid = polar(Pose(level));
     signature = grid.rowwise().mean();
     signature.normalize();
-    grid.normalize();
   }
 };
 
 struct Match {
   int candidates = 0, attempts = 0;
+  double local_similarity = 0, plane_overlap = 0;
+  bool recentered = false;
   uint64_t old_key = 0;
   double similarity = 0, ms = 0, overlap = 0, rmse = 0, ratio = 0;
   double correction = 0, angle = 0;
@@ -135,15 +143,16 @@ void registerCloud(const Frame &cur, const Cloud::Ptr &target, const Pose &prior
     const double radius = converged ? opt.inlier_dist_m :
         std::max(opt.inlier_dist_m, iter < 10 ? 3.0 : 1.0);
     double sum = 0;
-    size_t hits = 0;
+    size_t hits = 0, votes = 0;
     for (const Point &q : cur.points) {
       const Vec p = t * q.getVector3fMap().cast<double>();
       if (!nearest(p) || d2[0] > radius*radius) continue;
+      ++hits;
+      sum += d2[0];
       const auto &normal = normals[idx[0]];
       const Vec n = normal.getNormalVector3fMap().cast<double>();
       if (!n.allFinite() || !(normal.curvature < 0.08f)) continue;
-      ++hits;
-      sum += d2[0];
+      ++votes;
       const double e = n.dot(p - (*target)[idx[0]].getVector3fMap().cast<double>());
       Eigen::Matrix<double,6,1> J;
       J << p.cross(n), n;
@@ -154,10 +163,12 @@ void registerCloud(const Frame &cur, const Cloud::Ptr &target, const Pose &prior
     m.relative = t;
     m.overlap = double(hits) / cur.points.size();
     m.rmse = hits ? std::sqrt(sum/hits) : 0;
-    if (hits < 40) { m.reason = "overlap"; return; }
+    m.plane_overlap = double(votes) / cur.points.size();
+    if (votes < 40) { m.reason = "insufficient_normals"; return; }
     const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(H.bottomRightCorner<3,3>());
-    m.ratio = eig.eigenvalues()[0] / hits;
-    if (eig.info() != Eigen::Success || !(m.ratio >= opt.min_normal_ratio)) {
+    if (eig.info() != Eigen::Success) { m.reason = "unobservable"; return; }
+    m.ratio = eig.eigenvalues()[0] / votes;
+    if (!(m.ratio >= opt.min_normal_ratio)) {
       m.reason = "unobservable"; return;
     }
     if (converged) break;
@@ -214,6 +225,22 @@ Match search(const std::deque<Frame> &frames, const Frame &cur, const LoopOption
       if (score > m.similarity) { m.similarity=score; best=it->second; shift=s; }
     }
   }
+  // A translation changes both polar indices. Retry only failed proposals,
+  // re-binning the source at the candidate's gravity-levelled origin. The
+  // pose prior supplies yaw here, so no second cyclic rotation is applied.
+  m.local_similarity = m.similarity;
+  if (m.similarity < opt.min_similarity) {
+    for (auto it=ranked.begin(); it!=end; ++it) {
+      const auto &f = frames[it->second];
+      const auto grid = cur.polar(Pose(f.level) * f.pose.inverse() * cur.pose);
+      const double score = grid.cwiseProduct(f.grid).sum();
+      if (score > m.similarity) {
+        m.similarity = score;
+        best = it->second;
+        m.recentered = true;
+      }
+    }
+  }
   const auto &old = frames[best];
   m.old_key = old.key;
   if (m.similarity < opt.min_similarity) { m.reason="descriptor"; return m; }
@@ -232,8 +259,9 @@ Match search(const std::deque<Frame> &frames, const Frame &cur, const LoopOption
   downsample(merged,*target,opt.voxel_m);
   const Pose prior = old.pose.inverse() * cur.pose;
   Pose descriptor = prior;
-  descriptor.linear() = old.level.transpose() *
-      Eigen::AngleAxisd(2*M_PI*shift/sectors, Vec::UnitZ()) * cur.level;
+  if (!m.recentered)
+    descriptor.linear() = old.level.transpose() *
+        Eigen::AngleAxisd(2*M_PI*shift/sectors, Vec::UnitZ()) * cur.level;
   const auto start = steady_clock::now();
   ++m.attempts;
   registerCloud(cur,target,prior,descriptor,opt,m);
@@ -282,6 +310,17 @@ struct LoopClosure::Worker {
         if (!prepare(scan,opt,f)) m.reason = "invalid_cloud";
         else {
           m = search(frames,f,opt,last_loop);
+          // A prior-centred proposal or a match supported chiefly by nonplanes
+          // adds correlated evidence. In a GNSS-anchored graph do not spend the
+          // loop interval on such a supplement below unit RMS whitened innovation.
+          // This is a graph redundancy check after Euclidean ICP validation.
+          const bool supplemental = m.recentered || m.plane_overlap < opt.min_inlier_ratio;
+          if (scan.has_gnss_factors && supplemental && std::string(m.reason) == "accepted") {
+            // Three translation and three rotation components share two sigmas.
+            const double whitened = std::hypot(m.correction / opt.loop_trans_sigma,
+                                               m.angle * rad / opt.loop_rot_sigma);
+            if (whitened / std::sqrt(6.0) < 1.0) m.reason = "redundant";
+          }
           memory += sizeof(Frame)+f.points.points.capacity()*sizeof(Point);
           frames.push_back(std::move(f));
           if (std::string(m.reason)=="accepted") {
@@ -300,7 +339,8 @@ struct LoopClosure::Worker {
             << ',' << m.correction << ',' << m.angle;
         for (int i=0; i<3; ++i) log << ',' << m.relative.translation()[i];
         log << ',' << q.x() << ',' << q.y() << ',' << q.z() << ',' << q.w()
-            << ',' << memory << ',' << dropped.load() << '\n';
+            << ',' << memory << ',' << dropped.load() << ',' << m.local_similarity
+            << ',' << m.recentered << ',' << m.plane_overlap << '\n';
         log.flush();
       }
     }
@@ -315,7 +355,7 @@ LoopClosure::LoopClosure(const LoopOptions &opt, const std::string &path) : work
     if (!worker_->log) throw std::runtime_error("cannot open "+path);
     worker_->log << "stamp,current_key,old_key,candidates,similarity,decision,accepted_total,"
         "icp_attempts,icp_ms,overlap,rmse_m,normal_ratio,correction_m,rotation_deg,"
-        "tx,ty,tz,qx,qy,qz,qw,history_bytes,dropped_total\n";
+        "tx,ty,tz,qx,qy,qz,qw,history_bytes,dropped_total,local_similarity,recentered,plane_overlap\n";
   }
   worker_->thread = std::thread(&Worker::run,worker_.get());
 }

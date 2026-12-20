@@ -283,6 +283,9 @@ rtk_backend:
   livo_gravity_consistency_en: false
   # 形式协方差保留；多径标准差与接收机标准差按平方和开根号合成。
   # 同一有效协方差用于 NIS 和 Huber 因子，复用运动节点也执行 GNSS 限频。
+  # 默认关闭。最多 180 个连续入图 Fixed 提供二维运动跨度，近 8 点相对位移离散度
+  # 小于 8 cm 才逐步收紧，异常或失锁恢复原底噪。自适应下限 XY 10 cm、Z 16 cm。
+  gnss_adaptive_floor_en: false
   gnss_multipath_sigma_xy_m: 0.25
   gnss_multipath_sigma_z_m: 0.40
   gnss_limit_factor_rate: true
@@ -496,10 +499,10 @@ loop_closure:
   search_radius_m: 15.0          # 三维近邻半径（米）
   min_similarity: 0.55           # 极坐标描述子最小余弦相似度
   submap_half_window: 5          # 目标附近每侧至多选取的历史帧数
-  inlier_dist_m: 0.50            # 有效法线对应点最大欧氏距离（米）
+  inlier_dist_m: 0.50            # 全部内点最大欧氏距离（米）
   max_fitness_score: 0.25        # 内点欧氏距离 RMSE 上限（米）
-  min_inlier_ratio: 0.60         # 有效内点数除以当前点数
-  min_normal_ratio: 0.04         # 点面平移信息最小特征值除以内点数下限
+  min_inlier_ratio: 0.60         # 欧氏内点数除以当前点数
+  min_normal_ratio: 0.04         # 点面平移信息最小特征值除以可靠平面票数下限
   min_loop_interval_keyframes: 20 # 两次接受间的点云关键帧间隔
   max_correction_m: 4.0          # 相对位姿与先验的平移差上限（米）
   max_rotation_deg: 25.0         # 相对位姿与先验的转角差上限（度）

@@ -35,6 +35,7 @@ struct LoopScan {
   double time, travel;
   Eigen::Isometry3d world_from_key, key_from_scan;
   sensor_msgs::PointCloud2ConstPtr cloud;
+  bool has_gnss_factors = false;
 };
 
 struct LoopEdge {

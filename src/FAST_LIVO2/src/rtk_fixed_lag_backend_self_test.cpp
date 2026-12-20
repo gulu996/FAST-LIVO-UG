@@ -604,6 +604,40 @@ struct RtkFixedLagBackendSelfTestAccess {
                       .translation().norm() < 1e-8, "clean Fixed failed to recover");
     }
 
+    check(!c.gnss_adaptive_floor_en, "adaptive floor must be opt-in");
+    c.gnss_adaptive_floor_en = true;
+    b.validateParameters();
+    for (int i=0; i<24; ++i) {
+      fix.stamp = ros::Time(26+i,0);
+      const double a = i * M_PI / 8;
+      fix.position = gtsam::Point3(20*std::cos(a),20*std::sin(a),0);
+      check(b.createGraphNode({fix.stamp, gtsam::Pose3(gtsam::Rot3(), fix.position)}, "gnss", nullptr)
+            && b.addGnssFactor(fix,b.keyframes_.back()), "clean adaptive Fixed rejected");
+      if (i<8) check(b.last_floor_scale_==1.0, "adaptive warmup");
+    }
+    check(b.last_floor_scale_ < 0.5 && b.last_floor_scale_ >= 0.4, "open-sky floor");
+    const auto clean_count = b.gnss_factor_count_;
+    const auto anchor = fix.position;
+    for (int i=0; i<12; ++i) {
+      fix.stamp = ros::Time(50+i,0);
+      fix.position = anchor + gtsam::Vector3(14.3,0,0);
+      check(b.createGraphNode({fix.stamp,gtsam::Pose3(gtsam::Rot3(),anchor)}, "gnss", nullptr)
+            && !b.addGnssFactor(fix,b.keyframes_.back()) && b.last_reject_reason_=="GNSS_RESIDUAL_TOO_LARGE" &&
+            b.gnss_factor_count_==clean_count, "false Fixed entered adaptive graph");
+    }
+    fix.position = anchor;
+    fix.stamp = ros::Time(62,0);
+    check(b.createGraphNode({fix.stamp,gtsam::Pose3(gtsam::Rot3(),anchor)}, "gnss", nullptr) &&
+          b.addGnssFactor(fix,b.keyframes_.back()) && b.accepted_fixes_.size()==1 &&
+          b.last_floor_scale_==1.0, "gap recovery retained stale confidence");
+    for (int i=0;i<16;++i) {
+      const double a = i * M_PI / 8;
+      const gtsam::Point3 p(20*std::cos(a),20*std::sin(a),0);
+      b.accepted_fixes_.push_back({p,p+gtsam::Vector3(0,0,(i%2 ? 0.2 : -0.2)),i});
+    }
+    check(b.adaptiveFloorScale({anchor,anchor,0},gtsam::Rot3())==1.0, "multipath tightened floor");
+    std::cout << "adaptive GNSS: open, obstruction, gap, 12/12 false Fixed PASS\n";
+
     // Straight, level motion in a 1 degree tilted raw frame. Correlated
     // height errors start after an initial clear-sky segment.
     auto peakPitch = [&](bool continuous) {

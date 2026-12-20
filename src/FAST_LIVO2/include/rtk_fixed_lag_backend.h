@@ -122,6 +122,7 @@ struct BackendConfig {
   bool livo_continuous_time_noise_en = false;
   double livo_translation_sigma_per_sqrt_s_m = 0.008;
   double livo_rotation_sigma_per_sqrt_s_rad = 0.0004;
+  bool gnss_adaptive_floor_en = false;
   double gnss_multipath_sigma_xy_m = 0.0;
   double gnss_multipath_sigma_z_m = 0.0;
   double gnss_degraded_floor_scale = 1.0;
@@ -346,7 +347,9 @@ class RtkFixedLagBackend {
                                        const gtsam::Pose3 &raw_pose,
                                        gtsam::NonlinearFactorGraph &factors) const;
   gtsam::Vector6 livoProcessSigmas(double dt) const;
-  gtsam::Vector3 gnssEffectiveSigmas(const GnssMeasurement &measurement) const;
+  gtsam::Vector3 gnssEffectiveSigmas(const GnssMeasurement &measurement,
+                                     double floor_scale = 1.0) const;
+  double adaptiveFloorScale(const AlignmentPair &sample, const gtsam::Rot3 &rotation) const;
   bool createGraphNode(const RawOdomSample &sample,
                        const std::string &trigger,
                        gtsam::Key *created_key);
@@ -451,6 +454,8 @@ class RtkFixedLagBackend {
   std::deque<GnssMeasurement> pending_factor_gnss_;
   std::deque<UwbMeasurement> pending_uwb_;
   std::vector<AlignmentPair> alignment_pairs_;
+  std::deque<AlignmentPair> accepted_fixes_;
+  double last_floor_scale_ = 1.0;
   std::deque<Keyframe> keyframes_;
 
   std::unique_ptr<gtsam::IncrementalFixedLagSmoother> smoother_;

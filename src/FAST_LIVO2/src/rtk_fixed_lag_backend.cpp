@@ -488,6 +488,7 @@ void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
   params.param("livo_rotation_sigma_per_sqrt_s_rad",
                config_.livo_rotation_sigma_per_sqrt_s_rad,
                config_.livo_rotation_sigma_per_sqrt_s_rad);
+  params.param("gnss_adaptive_floor_en", config_.gnss_adaptive_floor_en, false);
   params.param("gnss_multipath_sigma_xy_m",
                config_.gnss_multipath_sigma_xy_m, config_.gnss_multipath_sigma_xy_m);
   params.param("gnss_multipath_sigma_z_m",
@@ -823,6 +824,10 @@ void RtkFixedLagBackend::validateParameters() const {
       if (!std::isfinite(value) || value < 0.0)
         throw std::invalid_argument("GNSS floors must be finite and nonnegative");
     }
+    if (config_.gnss_adaptive_floor_en &&
+        (config_.gnss_multipath_sigma_xy_m < 0.10 || config_.gnss_multipath_sigma_z_m < 0.16 ||
+         !std::isfinite(config_.prior_roll_pitch_sigma_rad)))
+      throw std::invalid_argument("adaptive GNSS requires XY/Z floors >= 0.10/0.16 m and finite tilt prior");
     if (config_.gnss_degraded_floor_scale > 1.0)
       throw std::invalid_argument("gnss_degraded_floor_scale must be in (0,1]");
   }
@@ -1309,7 +1314,7 @@ void RtkFixedLagBackend::pairClouds() {
         (stamp - k->stamp).toSec() > config_.max_raw_odom_interpolation_gap_s) continue;
     if (loops_->submit({k->key, k->stamp.toSec(), k->travel,
           Eigen::Isometry3d(graphPose(k->key).matrix()),
-          Eigen::Isometry3d(k->raw_pose.between(raw->pose).matrix()),cloud}))
+          Eigen::Isometry3d(k->raw_pose.between(raw->pose).matrix()), cloud, gnss_factor_count_ > 0}))
       last_cloud_key_stamp_ = k->stamp;
   }
 }
@@ -1485,12 +1490,53 @@ gtsam::Vector3 RtkFixedLagBackend::gnssBaseSigmas(
                          *quality_scale * *satellite_scale);
 }
 
+double RtkFixedLagBackend::adaptiveFloorScale(
+    const AlignmentPair &sample, const gtsam::Rot3 &rotation) const {
+  constexpr size_t recent = 8;
+  if (accepted_fixes_.size() < recent) return 1.0;
+
+  // A persistent offset can look very quiet on one straight segment. Require
+  // motion on both horizontal axes to distinguish a tilt from a height bias.
+  // A one-sigma prior tilt across the weak axis must exceed the height floor.
+  Eigen::Vector2d mean = Eigen::Vector2d::Zero();
+  for (const auto &p : accepted_fixes_) mean += p.odom_position.head<2>();
+  mean /= accepted_fixes_.size();
+  Eigen::Matrix2d scatter = Eigen::Matrix2d::Zero();
+  for (const auto &p : accepted_fixes_) {
+    const Eigen::Vector2d d = p.odom_position.head<2>() - mean;
+    scatter.noalias() += d * d.transpose();
+  }
+  const double weak_var = (scatter.trace() - std::hypot(
+      scatter(0,0) - scatter(1,1), 2 * scatter(0,1))) / (2 * accepted_fixes_.size());
+  const double span = config_.gnss_multipath_sigma_z_m / config_.prior_roll_pitch_sigma_rad;
+  if (!(weak_var > span * span)) return 1.0;
+
+  // Difference in a shared frame cancels global translation. The candidate
+  // can veto a boost, but only already accepted fixes can earn one.
+  const auto offset = [&](const AlignmentPair &p) -> gtsam::Vector3 {
+    return p.enu_position - rotation.rotate(p.odom_position);
+  };
+  const auto begin = accepted_fixes_.end() - recent;
+  gtsam::Vector3 center = gtsam::Vector3::Zero();
+  for (auto i = begin; i != accepted_fixes_.end(); ++i) center += offset(*i);
+  center /= recent;
+  double sum = 0;
+  for (auto i = begin; i != accepted_fixes_.end(); ++i)
+    sum += (offset(*i) - center).squaredNorm();
+  const double scatter_m = std::sqrt(sum / (recent - 1));
+  if ((offset(sample) - center).norm() > 0.15 || scatter_m >= 0.08) return 1.0;
+  const double target = std::max({0.10 / config_.gnss_multipath_sigma_xy_m,
+                                  0.16 / config_.gnss_multipath_sigma_z_m, scatter_m / 0.08});
+  return std::max(target, last_floor_scale_ - 0.10);
+}
+
 gtsam::Vector3 RtkFixedLagBackend::gnssEffectiveSigmas(
-    const GnssMeasurement &measurement) const {
+    const GnssMeasurement &measurement, double floor_scale) const {
   // Receiver quality and recovery apply to the reported uncertainty. Local
   // multipath is independent of that report, even for authoritative fixes.
   const auto base = clampGnssSigmas(measurement.sigmas, measurement.recovery_sigma_scale);
-  const double scale = lioDegradedAt(measurement.stamp) ? config_.gnss_degraded_floor_scale : 1.0;
+  const double scale = std::min(floor_scale, lioDegradedAt(measurement.stamp)
+      ? config_.gnss_degraded_floor_scale : 1.0);
   const double xy = scale * config_.gnss_multipath_sigma_xy_m;
   return {std::hypot(base.x(), xy), std::hypot(base.y(), xy),
           std::hypot(base.z(), scale * config_.gnss_multipath_sigma_z_m)};
@@ -2467,7 +2513,6 @@ bool RtkFixedLagBackend::addGnssFactor(
   GnssMeasurement effective_measurement = measurement;
   effective_measurement.recovery_sigma_scale =
       updateGnssRecoverySigmaScale(measurement.stamp);
-  effective_measurement.sigmas = gnssEffectiveSigmas(effective_measurement);
   const bool starts_recovery =
       last_added_gnss_factor_stamp_ns_ >= 0 &&
       static_cast<double>(measurement_stamp_ns -
@@ -2490,6 +2535,21 @@ bool RtkFixedLagBackend::addGnssFactor(
     return false;
   }
 
+  AlignmentPair sample;
+  double floor_scale = 1.0;
+  const bool fixed = measurement.raw_quality == fast_livo::GnssStatus::RTK_FIXED;
+  if (config_.gnss_adaptive_floor_en) {
+    if (!fixed || accepted_factor_gap_s > 2 * std::max(1.0, config_.gnss_node_min_interval_s)) {
+      accepted_fixes_.clear();
+      last_floor_scale_ = 1.0;
+    }
+    if (fixed) {
+      sample = {keyframe.raw_pose.transformFrom(config_.antenna_lever_arm_body_m),
+                measurement.position, measurement_stamp_ns};
+      floor_scale = adaptiveFloorScale(sample, pose.rotation().compose(keyframe.raw_pose.rotation().inverse()));
+    }
+  }
+  effective_measurement.sigmas = gnssEffectiveSigmas(effective_measurement, floor_scale);
   gtsam::Matrix36 antenna_jacobian;
   const gtsam::Point3 predicted = pose.transformFrom(
       config_.antenna_lever_arm_body_m, antenna_jacobian);
@@ -2547,6 +2607,11 @@ bool RtkFixedLagBackend::addGnssFactor(
     return false;
   }
 
+  if (config_.gnss_adaptive_floor_en && fixed) {
+    accepted_fixes_.push_back(sample);
+    if (accepted_fixes_.size() > 180) accepted_fixes_.pop_front();
+    last_floor_scale_ = floor_scale;
+  }
   quality_.factor(measurement.stamp.toSec(), true, "ACCEPTED");
   ++gnss_accepted_;
   ++gnss_factor_count_;
@@ -2620,6 +2685,7 @@ bool RtkFixedLagBackend::addGnssFactor(
          << " dt=" << last_gnss_dt_s_ << " residual=" << residual_m
          << " nis=" << nis << " effective_sigmas=["
          << effective_measurement.sigmas.transpose() << "] accepted=1";
+  if (config_.gnss_adaptive_floor_en) detail << " adaptive_floor_scale=" << floor_scale;
   queueTextEvent("GNSS_FACTOR_ADDED", detail.str());
   ROS_INFO_STREAM_THROTTLE(config_.log_interval_s,
                            "[RTK_BACKEND_GNSS_FACTOR] " << detail.str());

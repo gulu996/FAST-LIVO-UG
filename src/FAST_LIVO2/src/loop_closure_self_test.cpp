@@ -3,6 +3,7 @@
 #include <boost/make_shared.hpp>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -134,6 +135,61 @@ struct RtkFixedLagBackendSelfTestAccess {
       for (int i=0;i<3;++i) std::getline(csv,line);
       check(line.find("unobservable")!=std::string::npos, "geometry gate not exercised");
     }
+    const auto verify = [&](const sensor_msgs::PointCloud2Ptr &scan, const Pose &pose) {
+      LoopClosure worker(c.loop,path);
+      worker.submit({1,1,0,identity,identity,old});
+      worker.submit({2,101,40,pose,identity,scan});
+      worker.stop();
+      check(worker.takeEdges().size()==1, "expected a geometric match");
+      std::ifstream csv(path);
+      std::string line;
+      for (int i=0;i<3;++i) std::getline(csv,line);
+      std::istringstream row(line);
+      std::vector<std::string> cols;
+      while (std::getline(row,line,',')) cols.push_back(line);
+      return cols;
+    };
+    Pose tilted = identity;
+    tilted.rotate(Eigen::AngleAxisd(0.45,Eigen::Vector3d::UnitY()));
+    tilted.rotate(Eigen::AngleAxisd(-0.35,Eigen::Vector3d::UnitX()));
+    const auto levelled = verify(scene(3,tilted),tilted);
+    check(std::stod(levelled.at(23)) > 0.85, "roll/pitch changed the local descriptor");
+    Pose shifted = identity;
+    shifted.translation() << 8.0, 4.0, 0.0;
+    const auto translated = verify(scene(3,shifted),shifted);
+    check(translated.at(24)=="1" && std::stod(translated.at(23)) < c.loop.min_similarity,
+          "common-origin descriptor retry was not exercised");
+
+    // A volumetric canopy is a valid Euclidean match but a poor normal source.
+    sensor_msgs::PointCloud2Modifier mod(*old);
+    const auto walls = old->width;
+    mod.resize(walls + 16*16*16);
+    sensor_msgs::PointCloud2Iterator<float> it(*old,"x");
+    it += walls;
+    for (int i=0; i<16*16*16; ++i,++it) {
+      it[0] = -4.f + (i%16)*0.5f;
+      it[1] = -4.f + ((i/16)%16)*0.5f;
+      it[2] = 6.f + (i/256)*0.5f;
+    }
+    const auto mixed = verify(old,identity);
+    check(std::stod(mixed.at(9)) >= c.loop.min_inlier_ratio &&
+          std::stod(mixed.at(25)) < c.loop.min_inlier_ratio &&
+          std::stod(mixed.at(11)) >= c.loop.min_normal_ratio,
+          "Euclidean overlap must be independent of normal votes");
+    // A redundant GNSS-backed match must not consume the interval or hide
+    // the very next geometrically valid correction above the noise floor.
+    LoopClosure anchored(c.loop,"");
+    Pose displaced = identity;
+    // Each translation component is below sigma but their norm exceeds it.
+    displaced.translation().setConstant(0.15);
+    anchored.submit({1,1,0,identity,identity,old,true});
+    anchored.submit({2,101,40,identity,identity,old,true});
+    anchored.submit({3,102,41,displaced,identity,old,true});
+    displaced.translation() << 0.6, 0.0, 0.0;
+    anchored.submit({4,103,42,displaced,identity,old,true});
+    anchored.stop();
+    const auto edges = anchored.takeEdges();
+    check(edges.size()==1 && edges.front().current_key==4, "redundant supplemental edge consumed interval");
     std::remove(path.c_str());
     for (int i=0; i<20; ++i) {
       LoopClosure worker(c.loop,"");
