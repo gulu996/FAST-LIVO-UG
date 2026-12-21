@@ -101,8 +101,6 @@ imu:
 lio:
   # 连续拒帧达到此数后，拒帧不累积 IMU 平移，速度清零。LIO 提交后恢复，0 关闭。
   reject_hold_frames: 5
-  # eight_root（默认，稀疏室外跨体素召回）或 home_first_boundary（大尺寸体素密集管廊/楼梯防错配）
-  voxel_neighbor_query_mode: "eight_root"
   max_iterations: 5
   map_update_stride: 1
   dept_err: 0.02
