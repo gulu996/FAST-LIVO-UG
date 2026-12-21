@@ -39,6 +39,11 @@ struct GnssAdapterConfig
   int pose_input_quality = static_cast<int>(GnssQuality::RTK_FLOAT);
   int pose_input_num_sv = 0;
   bool gnss_pose_covariance_authoritative = false;
+  // Opt-in covariance classification for PoseWithCovarianceStamped (0 disables).
+  // When pose_fixed_max_sigma_xy_m > 0, classify as RTK_FIXED iff h_acc <= xy
+  // limit and (z limit <= 0 or v_acc <= z limit), else RTK_FLOAT.
+  double pose_fixed_max_sigma_xy_m = 0.0;
+  double pose_fixed_max_sigma_z_m = 0.0;
 
   std::string origin_mode = "first_fixed";
   Eigen::Vector3d origin_lla = Eigen::Vector3d::Zero();

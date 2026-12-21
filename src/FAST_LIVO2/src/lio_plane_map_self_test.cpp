@@ -101,6 +101,40 @@ int main()
     assert(matches.size() == 1 && matches[0].voxel_x_ == 1 &&
            matches[0].voxel_y_ == 1 && matches[0].voxel_z_ == 0);
   }
+  // In home_first_boundary mode:
+  // 1) A boundary point still crosses into a closer neighbor plane;
+  // 2) A worse-residual neighbor must not override a tighter home plane even if
+  //    the neighbor has a smaller plane variance (higher 1/sqrt(sigma) prefactor);
+  // 3) A point strictly inside the interior half of its home voxel must not jump
+  //    across cell boundaries when the home root is empty.
+  {
+    map.config_setting_.voxel_neighbor_query_mode = "home_first_boundary";
+    map.BuildResidualListOMP(query, matches);
+    assert(matches.size() == 1 && matches[0].voxel_x_ == 1 &&
+           matches[0].voxel_y_ == 1 && matches[0].voxel_z_ == 0);
+    map.voxel_map_[VOXEL_LOCATION(0,0,0)]->plane_ptr_->d_ = node.plane_ptr_->d_ + .002;
+    map.voxel_map_[VOXEL_LOCATION(0,0,0)]->plane_ptr_->plane_var_ *= 4.0;
+    map.voxel_map_[VOXEL_LOCATION(1,1,0)]->plane_ptr_->d_ = node.plane_ptr_->d_ + .03;
+    map.voxel_map_[VOXEL_LOCATION(1,1,0)]->plane_ptr_->plane_var_ *= 0.05;
+    map.BuildResidualListOMP(query, matches);
+    assert(matches.size() == 1 && matches[0].voxel_x_ == 0 &&
+           matches[0].voxel_y_ == 0 && matches[0].voxel_z_ == 0);
+  }
+  {
+    VoxelMapManager interior_map;
+    interior_map.config_setting_ = VoxelMapConfig{};
+    interior_map.config_setting_.max_voxel_size_ = 1.;
+    interior_map.config_setting_.sigma_num_ = 3.;
+    interior_map.config_setting_.voxel_neighbor_query_mode = "home_first_boundary";
+    auto *neighbor = new VoxelOctoTree(0,0,5,50,.005);
+    *neighbor->plane_ptr_ = *node.plane_ptr_;
+    interior_map.voxel_map_[VOXEL_LOCATION(1,1,0)] = neighbor;
+    std::vector<pointWithVar> interior_q(1);
+    interior_q[0].point_w = V(.5, .5, .7);
+    interior_q[0].var = M3D::Identity() * .001;
+    interior_map.BuildResidualListOMP(interior_q, matches);
+    assert(matches.empty());
+  }
   for(int i=0;i<10000;++i)assert(planeTangentialDistanceSquared(V(0,0,.000001*i),V(0,0,1))==0);
   assert(!std::isfinite(planeTangentialDistanceSquared(V::Zero(),V::Zero())));
   VOXEL_LOCATION key;

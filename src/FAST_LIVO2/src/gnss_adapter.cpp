@@ -170,6 +170,12 @@ bool GnssAdapter::loadConfig(ros::NodeHandle &nh, GnssAdapterConfig &config) con
   params.param<bool>("gnss_pose_covariance_authoritative",
                      config.gnss_pose_covariance_authoritative,
                      config.gnss_pose_covariance_authoritative);
+  params.param<double>("pose_fixed_max_sigma_xy_m",
+                       config.pose_fixed_max_sigma_xy_m,
+                       config.pose_fixed_max_sigma_xy_m);
+  params.param<double>("pose_fixed_max_sigma_z_m",
+                       config.pose_fixed_max_sigma_z_m,
+                       config.pose_fixed_max_sigma_z_m);
 
   params.param<std::string>("origin_mode", config.origin_mode, config.origin_mode);
   if (!loadVector3(params, "origin_lla", config.origin_lla)) return false;
@@ -228,6 +234,14 @@ bool GnssAdapter::validateConfig(const GnssAdapterConfig &config) const
       config.pose_input_num_sv < 0 || config.pose_input_num_sv > 255)
   {
     ROS_ERROR("[GNSS_ADAPTER] pose_input_quality must be 1..4 and pose_input_num_sv must be 0..255.");
+    return false;
+  }
+  if (!std::isfinite(config.pose_fixed_max_sigma_xy_m) ||
+      !std::isfinite(config.pose_fixed_max_sigma_z_m) ||
+      config.pose_fixed_max_sigma_xy_m < 0.0 ||
+      config.pose_fixed_max_sigma_z_m < 0.0)
+  {
+    ROS_ERROR("[GNSS_ADAPTER] pose_fixed_max_sigma_{xy,z}_m must be finite and >= 0.");
     return false;
   }
   if (config.input_mode == "pose_with_covariance_stamped" &&
@@ -748,9 +762,18 @@ GnssAdapterResult GnssAdapter::process(
   last_measurement_time_ns_ = measurement_time_ns;
 
   // ponytail: this wire format omits per-epoch solution metadata; use one
-  // explicit configured quality instead of inventing a hidden heuristic.
-  const GnssQuality quality =
-      static_cast<GnssQuality>(config_.pose_input_quality);
+  // explicit configured quality unless covariance classification is enabled.
+  status.h_acc = std::sqrt(std::max(covariance_x, covariance_y));
+  status.v_acc = std::sqrt(covariance_z);
+  GnssQuality quality = static_cast<GnssQuality>(config_.pose_input_quality);
+  if (config_.pose_fixed_max_sigma_xy_m > 0.0)
+  {
+    const bool z_ok = config_.pose_fixed_max_sigma_z_m <= 0.0 ||
+                      status.v_acc <= config_.pose_fixed_max_sigma_z_m;
+    quality = (status.h_acc <= config_.pose_fixed_max_sigma_xy_m && z_ok)
+                  ? GnssQuality::RTK_FIXED
+                  : GnssQuality::RTK_FLOAT;
+  }
   status.raw_quality = static_cast<uint8_t>(quality);
   status.filtered_quality = static_cast<uint8_t>(quality);
   status.valid_fix = true;
@@ -759,8 +782,6 @@ GnssAdapterResult GnssAdapter::process(
   status.carr_soln = quality == GnssQuality::RTK_FIXED
                          ? 2
                          : (quality == GnssQuality::RTK_FLOAT ? 1 : 0);
-  status.h_acc = std::sqrt(std::max(covariance_x, covariance_y));
-  status.v_acc = std::sqrt(covariance_z);
   status.accepted = qualityAccepted(quality);
   if (!status.accepted)
   {

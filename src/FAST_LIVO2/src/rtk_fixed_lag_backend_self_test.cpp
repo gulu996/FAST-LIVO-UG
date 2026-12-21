@@ -987,7 +987,19 @@ struct RtkFixedLagBackendSelfTestAccess {
     backend.gnssStatusCallback(fixed_lost);
     const bool true_loss_reset = backend.alignment_pairs_.empty() &&
                                  backend.pending_alignment_gnss_.empty();
-    return {quality_gate_preserved, true_loss_reset};
+    // With alignment_reset_on_quality_drop=false, brief Float drops must not
+    // wipe already collected Fixed alignment pairs.
+    backend.config_.alignment_reset_on_quality_drop = false;
+    backend.alignment_pairs_.push_back(
+        AlignmentPair{gtsam::Point3(1, 0, 0), gtsam::Point3(1, 0, 0), 1300000000LL});
+    fast_livo::GnssStatusPtr float_drop(new fast_livo::GnssStatus());
+    float_drop->header.stamp = ros::Time(1, 400000000);
+    float_drop->filtered_quality = fast_livo::GnssStatus::RTK_FLOAT;
+    float_drop->accepted = false;
+    float_drop->reject_reason = "QUALITY_NOT_ENABLED";
+    backend.gnssStatusCallback(float_drop);
+    const bool preserved_when_disabled = backend.alignment_pairs_.size() == 1;
+    return {quality_gate_preserved && preserved_when_disabled, true_loss_reset};
   }
 
   static bool runGnssQualityPolicyCheck() {

@@ -8,11 +8,13 @@ gnss_adapter:
   output_odom_topic: "/gnss/enu_odom"
   output_status_topic: "/gnss_fusion/status"
   publish_local_enu_odometry: true
-  pose_input_quality: 3  # GnssStatus.RTK_FLOAT; source message has no quality.
+  pose_input_quality: 3  # Fallback when pose_fixed_max_sigma_xy_m <= 0.
   pose_input_num_sv: 0   # Unknown; do not invent a satellite count.
-  # The producer already encodes its complete Fixed/Float uncertainty policy
-  # in pose.covariance. Do not apply backend quality/satellite inflation again.
+  # The producer encodes Q=1 Fixed (sigma_xy<=0.31m, sigma_z<=0.59m) and Q=2 Float
+  # (sigma_xy>=1.50m, sigma_z>=2.50m) with zero overlap in pose.covariance.
   gnss_pose_covariance_authoritative: true
+  pose_fixed_max_sigma_xy_m: 0.50
+  pose_fixed_max_sigma_z_m: 1.00
 
   # Unused in status-only mode; retained as valid defaults for the shared adapter.
   origin_mode: "average_fixed"
@@ -45,7 +47,7 @@ gnss_adapter:
   require_monotonic_time: true
 
   accept_rtk_fixed: true
-  accept_rtk_float: true
+  accept_rtk_float: false
   accept_differential: false
   accept_single: false
 

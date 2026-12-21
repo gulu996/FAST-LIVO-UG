@@ -65,6 +65,7 @@ rtk_backend:
   alignment_min_baseline_m: 15.0  # 米，按有效配对的水平跨度判断
   alignment_max_pair_time_diff_s: 0.05
   alignment_max_rmse_m: 0.5
+  alignment_reset_on_quality_drop: true  # 默认 true 保持原契约；多径交替掉锁场景可设 false
 
   # Official offsets are expressed from the IMU/body state origin, in IMU axes.
   antenna_lever_arm_body_m: [0.023, -0.023, 0.090]

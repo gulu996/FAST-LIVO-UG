@@ -565,6 +565,43 @@ void testStatusOnlyModeDoesNotCreateLocalEnu()
         !result.publish_odometry && !result.origin_initialized_now,
         "status-only mode must preserve quality acceptance without creating local ENU odometry");
 }
+
+void testPoseCovarianceQualityClassification()
+{
+  GnssAdapterConfig config;
+  config.input_mode = "pose_with_covariance_stamped";
+  config.pose_input_quality = static_cast<int>(GnssQuality::RTK_FLOAT);
+  config.pose_fixed_max_sigma_xy_m = 0.50;
+  config.pose_fixed_max_sigma_z_m = 1.00;
+  config.accept_rtk_fixed = true;
+  config.accept_rtk_float = false;
+  GnssAdapter adapter(config);
+
+  geometry_msgs::PoseWithCovarianceStamped low_cov;
+  low_cov.header.stamp = ros::Time(100.0);
+  low_cov.pose.pose.position.x = 1.0;
+  low_cov.pose.pose.position.y = 2.0;
+  low_cov.pose.pose.position.z = 3.0;
+  low_cov.pose.covariance[0] = 0.0625;  // sigma_x = 0.25 m
+  low_cov.pose.covariance[7] = 0.0625;  // sigma_y = 0.25 m
+  low_cov.pose.covariance[14] = 0.25;   // sigma_z = 0.50 m
+  const GnssAdapterResult fixed_res = adapter.process(low_cov, ros::Time(100.0));
+  check(fixed_res.status.accepted && fixed_res.publish_odometry &&
+        fixed_res.status.raw_quality == static_cast<uint8_t>(GnssQuality::RTK_FIXED) &&
+        fixed_res.status.carr_soln == 2,
+        "low-sigma pose must classify as RTK_FIXED and be accepted");
+
+  geometry_msgs::PoseWithCovarianceStamped high_cov = low_cov;
+  high_cov.header.stamp = ros::Time(101.0);
+  high_cov.pose.covariance[0] = 2.25;   // sigma_x = 1.50 m
+  high_cov.pose.covariance[7] = 2.25;
+  high_cov.pose.covariance[14] = 6.25;
+  const GnssAdapterResult float_res = adapter.process(high_cov, ros::Time(101.0));
+  check(!float_res.status.accepted && !float_res.publish_odometry &&
+        float_res.status.raw_quality == static_cast<uint8_t>(GnssQuality::RTK_FLOAT) &&
+        float_res.status.reject_reason == "QUALITY_NOT_ENABLED",
+        "high-sigma pose must classify as RTK_FLOAT and be rejected when float is disabled");
+}
 } // namespace
 
 int main()
@@ -572,6 +609,7 @@ int main()
   try
   {
     testPoseWithCovarianceInput();
+    testPoseCovarianceQualityClassification();
     testStampedLocalTimeAndMetadataGates();
     testStampedLocalLossAndRecovery();
     testFixedStateIgnoresUnavailableAccuracyRecord();

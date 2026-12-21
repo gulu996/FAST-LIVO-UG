@@ -125,6 +125,9 @@ imu:
   gyr_cov: 0.03
 
 lio:
+  reject_hold_frames: 5
+  # 密集管廊/金属楼梯且 voxel_size=0.8 m，采用当前体素优先 + 0.25 边界带邻域回退
+  voxel_neighbor_query_mode: "home_first_boundary"
   max_iterations: 3
   map_update_stride: 2
   icp_min_iterations: 1

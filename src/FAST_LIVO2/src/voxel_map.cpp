@@ -124,6 +124,15 @@ void loadVoxelConfig(ros::NodeHandle &nh, VoxelMapConfig &voxel_config)
   nh.param<vector<int>>("lio/layer_init_num", voxel_config.layer_init_num_, vector<int>{5,5,5,5,5});
   nh.param<int>("lio/max_points_num", voxel_config.max_points_num_, 50);
   nh.param<int>("lio/max_iterations", voxel_config.max_iterations_, 5);
+  nh.param<std::string>("lio/voxel_neighbor_query_mode",
+                        voxel_config.voxel_neighbor_query_mode, "eight_root");
+  if (voxel_config.voxel_neighbor_query_mode != "eight_root" &&
+      voxel_config.voxel_neighbor_query_mode != "home_first_boundary")
+  {
+    ROS_WARN("Invalid lio/voxel_neighbor_query_mode='%s'; using 'eight_root'.",
+             voxel_config.voxel_neighbor_query_mode.c_str());
+    voxel_config.voxel_neighbor_query_mode = "eight_root";
+  }
 
   nh.param<bool>("local_map/map_sliding_en", voxel_config.map_sliding_en, false);
   nh.param<int>("local_map/half_map_size", voxel_config.half_map_size, 100);
@@ -2756,33 +2765,97 @@ void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list, s
     // ponytail: fixed eight-root stencil bounds query cost; it is not a global
     // nearest-plane search and does not change map insertion or retention.
     const int64_t home[3] = {position.x, position.y, position.z};
-    int offset[3];
-    for (int axis = 0; axis < 3; ++axis)
-      offset[axis] = pv.point_w[axis] / voxel_size -
-                         static_cast<double>(home[axis]) < 0.5 ? -1 : 1;
     PointToPlane single_ptpl;
     bool is_sucess = false;
     double prob = 0;
     VOXEL_LOCATION matched_position = position;
-    for (int mask = 0; mask < 8; ++mask)
+    if (config_setting_.voxel_neighbor_query_mode == "home_first_boundary")
     {
-      int64_t key[3] = {home[0], home[1], home[2]};
-      bool representable = true;
+      // Query the home root first. Only search adjacent roots across axes where
+      // the point lies inside the outer quarter-voxel boundary strip. When the
+      // home voxel already matched a valid plane, a boundary neighbor may only
+      // override it if the neighbor has both higher probability and strictly
+      // smaller point-to-plane residual (preventing lower-variance distant walls
+      // or pipes from pulling interior/stairwell points off their true surface).
+      int offset[3];
       for (int axis = 0; axis < 3; ++axis)
       {
-        if (!(mask & (1 << axis))) continue;
-        if ((offset[axis] > 0 && key[axis] == std::numeric_limits<int64_t>::max()) ||
-            (offset[axis] < 0 && key[axis] == std::numeric_limits<int64_t>::min()))
-        { representable = false; break; }
-        key[axis] += offset[axis];
+        const double frac = pv.point_w[axis] / voxel_size - static_cast<double>(home[axis]);
+        offset[axis] = frac < 0.25 ? -1 : (frac > 0.75 ? 1 : 0);
       }
-      if (!representable) continue;
-      const VOXEL_LOCATION candidate_key(key[0], key[1], key[2]);
-      VoxelOctoTree *node = find_voxel_tree(candidate_key);
-      if (!node) continue;
-      const double previous_probability = prob;
-      build_single_residual(pv, node, 0, is_sucess, prob, single_ptpl);
-      if (prob > previous_probability) matched_position = candidate_key;
+      VoxelOctoTree *home_node = find_voxel_tree(position);
+      if (home_node)
+        build_single_residual(pv, home_node, 0, is_sucess, prob, single_ptpl);
+      const bool home_matched = is_sucess;
+      for (int mask = 1; mask < 8; ++mask)
+      {
+        bool active = true;
+        int64_t key[3] = {home[0], home[1], home[2]};
+        for (int axis = 0; axis < 3; ++axis)
+        {
+          if (!(mask & (1 << axis))) continue;
+          if (offset[axis] == 0) { active = false; break; }
+          if ((offset[axis] > 0 && key[axis] == std::numeric_limits<int64_t>::max()) ||
+              (offset[axis] < 0 && key[axis] == std::numeric_limits<int64_t>::min()))
+          { active = false; break; }
+          key[axis] += offset[axis];
+        }
+        if (!active) continue;
+        const VOXEL_LOCATION candidate_key(key[0], key[1], key[2]);
+        VoxelOctoTree *node = find_voxel_tree(candidate_key);
+        if (!node) continue;
+        if (!home_matched)
+        {
+          const double previous_probability = prob;
+          build_single_residual(pv, node, 0, is_sucess, prob, single_ptpl);
+          if (prob > previous_probability) matched_position = candidate_key;
+        }
+        else
+        {
+          PointToPlane cand_ptpl;
+          bool cand_ok = false;
+          double cand_prob = 0.0;
+          pointWithVar cand_pv = pv;
+          build_single_residual(cand_pv, node, 0, cand_ok, cand_prob, cand_ptpl);
+          if (cand_ok && cand_prob > prob &&
+              std::fabs(cand_ptpl.dis_to_plane_) < std::fabs(single_ptpl.dis_to_plane_))
+          {
+            prob = cand_prob;
+            pv.normal = cand_pv.normal;
+            single_ptpl = cand_ptpl;
+            matched_position = candidate_key;
+          }
+        }
+      }
+    }
+    else
+    {
+      // Default eight_root mode: compare the eight nearest voxel centres,
+      // including face/edge neighbours. Preserves sparse-outdoor recall.
+      int offset[3];
+      for (int axis = 0; axis < 3; ++axis)
+        offset[axis] = pv.point_w[axis] / voxel_size -
+                           static_cast<double>(home[axis]) < 0.5 ? -1 : 1;
+      for (int mask = 0; mask < 8; ++mask)
+      {
+        int64_t key[3] = {home[0], home[1], home[2]};
+        bool representable = true;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+          if (!(mask & (1 << axis))) continue;
+          if ((offset[axis] > 0 && key[axis] == std::numeric_limits<int64_t>::max()) ||
+              (offset[axis] < 0 && key[axis] == std::numeric_limits<int64_t>::min()))
+          { representable = false; break; }
+          key[axis] += offset[axis];
+        }
+        if (!representable) continue;
+        const VOXEL_LOCATION candidate_key(key[0], key[1], key[2]);
+        VoxelOctoTree *node = find_voxel_tree(candidate_key);
+        if (!node) continue;
+        const double previous_probability = prob;
+        build_single_residual(pv, node, 0, is_sucess, prob, single_ptpl);
+        if (prob > previous_probability) matched_position = candidate_key;
+      }
     }
     if (is_sucess)
     {

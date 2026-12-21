@@ -103,6 +103,10 @@ typedef struct VoxelMapConfig
   double icp_max_trans_step_m;
 
   bool deterministic_lio_update_en;
+  // "eight_root" (default, preserves sparse-outdoor boundary recall) or
+  // "home_first_boundary" (home voxel first + 0.25 boundary-strip fallback with
+  // residual-guarded override, for dense large-voxel indoor/stairwell maps).
+  std::string voxel_neighbor_query_mode = "eight_root";
 
   // Frame-level measurement transaction validation. These are broad safety
   // bounds, not dataset-accuracy tuning knobs.

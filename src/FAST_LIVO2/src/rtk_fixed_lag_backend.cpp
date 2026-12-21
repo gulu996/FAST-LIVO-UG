@@ -515,6 +515,9 @@ void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
                config_.alignment_max_pair_time_diff_s);
   params.param("alignment_max_rmse_m", config_.alignment_max_rmse_m,
                config_.alignment_max_rmse_m);
+  params.param("alignment_reset_on_quality_drop",
+               config_.alignment_reset_on_quality_drop,
+               config_.alignment_reset_on_quality_drop);
   params.param("min_gnss_sigma_xy_m", config_.min_gnss_sigma_xy_m,
                config_.min_gnss_sigma_xy_m);
   params.param("min_gnss_sigma_z_m", config_.min_gnss_sigma_z_m,
@@ -1415,7 +1418,8 @@ void RtkFixedLagBackend::gnssStatusCallback(
   if (!usable || message->raw_quality != fast_livo::GnssStatus::RTK_FIXED)
     gnss_reacquisition_candidate_count_ = 0;
   if (!usable) {
-    if (!alignment_.valid && !quality_enabled) {
+    if (!alignment_.valid && !quality_enabled &&
+        config_.alignment_reset_on_quality_drop) {
       resetAlignmentCollection(message->reject_reason.empty()
                                    ? "GNSS_QUALITY_NOT_ENABLED"
                                    : message->reject_reason);

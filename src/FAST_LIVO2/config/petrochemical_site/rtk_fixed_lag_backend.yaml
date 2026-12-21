@@ -5,11 +5,27 @@ ppk_covariance:
   float_ar_sigma_scale_max: 2.0
 
 rtk_backend:
+  graph_mode: "global_isam2"
   enable: true
   accept_rtk_fixed: true
-  accept_rtk_float: true
+  accept_rtk_float: false
   accept_differential: false
   accept_single: false
+
+  livo_continuous_time_noise_en: true
+  livo_translation_sigma_per_sqrt_s_m: 0.008
+  livo_rotation_sigma_per_sqrt_s_rad: 0.0004
+  livo_gravity_consistency_en: false
+  gnss_adaptive_floor_en: false
+  gnss_multipath_sigma_xy_m: 0.25
+  gnss_multipath_sigma_z_m: 0.40
+  gnss_limit_factor_rate: true
+  gnss_degraded_floor_scale: 0.8
+  gnss_reacquisition_en: false
+  gnss_correlated_bias_guard_en: true
+  gnss_bias_reset_gap_s: 30.0
+  alignment_outlier_floor_m: 0.5
+  alignment_reset_on_quality_drop: false
 
   raw_odom_topic: "/backend/livo_odom_raw"
   # PPK east_m,north_m,up_m are already relative to the competition BASE.
@@ -25,14 +41,14 @@ rtk_backend:
   keyframe_rotation_deg: 8.0
   keyframe_max_interval_s: 1.0
   raw_odom_buffer_seconds: 5.0
-  # Stone-site LIVO odometry sensor stamps showed gaps up to ~0.200 s.
-  max_raw_odom_interpolation_gap_s: 0.25
+  # 5 Hz LiDAR scans (0.20 s) can jitter slightly above 0.25 s; 0.35 s = 1.75x period.
+  max_raw_odom_interpolation_gap_s: 0.35
   reuse_existing_node_time_diff_s: 0.02
-  gnss_node_min_interval_s: 0.20
-  max_active_states: 300
+  gnss_node_min_interval_s: 1.0
+  max_active_states: 512
 
   alignment_min_pairs: 20
-  alignment_min_baseline_m: 8.0
+  alignment_min_baseline_m: 15.0
   alignment_max_pair_time_diff_s: 0.05
   alignment_max_rmse_m: 0.5
 
@@ -43,27 +59,19 @@ rtk_backend:
   # applying only the rover side would be an incomplete reference conversion.
   result_pose_lever_arm_body_m: [0.0, 0.0, 0.0]
 
-  min_gnss_sigma_xy_m: 0.03
-  min_gnss_sigma_z_m: 0.05
-  max_gnss_sigma_xy_m: 2.0
-  max_gnss_sigma_z_m: 3.0
-  # PPK Float SDs are conditional estimates and were over-confident near P9.
-  # Inflate sigma (not variance) and further penalize low satellite counts.
-  rtk_float_sigma_scale: 3.0
-  rtk_float_reference_satellites: 10
-  rtk_float_satellite_sigma_scale_max: 1.5
-  # The adapter first confirms recovery; the backend then fades information in
-  # after a long data gap instead of applying full GNSS weight immediately.
-  gnss_recovery_gap_threshold_s: 5.0
-  gnss_recovery_ramp_duration_s: 10.0
-  gnss_recovery_initial_sigma_scale: 4.0
-  # Float remains at the initial recovery scale. Fade starts only after this
-  # many accepted raw Fixed factors with no larger inter-factor gap.
-  gnss_recovery_fixed_confirm_factors: 5
+  min_gnss_sigma_xy_m: 0.000001
+  min_gnss_sigma_z_m: 0.000001
+  max_gnss_sigma_xy_m: 10.0
+  max_gnss_sigma_z_m: 10.0
+  rtk_float_sigma_scale: 1.0
+  rtk_float_reference_satellites: 0
+  rtk_float_satellite_sigma_scale_max: 1.0
+  gnss_recovery_gap_threshold_s: 0.0
+  gnss_recovery_ramp_duration_s: 0.0
+  gnss_recovery_initial_sigma_scale: 1.0
+  gnss_recovery_fixed_confirm_factors: 1
   gnss_recovery_fixed_max_gap_s: 0.5
-  # Bound cumulative information from the long post-outage Float sequence.
-  # Normal GNSS factor rate resumes as soon as stable Fixed starts the fade.
-  gnss_recovery_float_factor_rate_hz: 1.0
+  gnss_recovery_float_factor_rate_hz: 0.0
   max_gnss_residual_m: 3.0
   max_gnss_nis: 11.34
   robust_kernel: "huber"
@@ -99,3 +107,22 @@ rtk_backend:
   flush_interval_s: 1.0
   save_text_log: true
   text_log_file: "rtk_backend.log"
+
+loop_closure:
+  enable: true
+  voxel_m: 0.35
+  max_points: 2500
+  min_time_separation_s: 30.0
+  min_travel_distance_m: 30.0
+  search_radius_m: 15.0
+  min_similarity: 0.55
+  submap_half_window: 5
+  inlier_dist_m: 0.50
+  max_fitness_score: 0.25
+  min_inlier_ratio: 0.60
+  min_normal_ratio: 0.04
+  min_loop_interval_keyframes: 20
+  max_correction_m: 4.0
+  max_rotation_deg: 25.0
+  loop_rot_sigma: 0.035
+  loop_trans_sigma: 0.20

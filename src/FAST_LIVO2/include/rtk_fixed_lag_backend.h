@@ -136,6 +136,10 @@ struct BackendConfig {
   double alignment_min_baseline_m = 8.0;
   double alignment_max_pair_time_diff_s = 0.05;
   double alignment_max_rmse_m = 0.5;
+  // When true (default), any disabled-quality status during startup resets the
+  // collected alignment pairs. Set false in intermittent-Fixed multipath scenes
+  // so valid Fixed pairs survive brief Float drops while accumulating baseline.
+  bool alignment_reset_on_quality_drop = true;
   gtsam::Point3 antenna_lever_arm_body_m{0.0, 0.0, 0.0};
   gtsam::Point3 result_pose_lever_arm_body_m{0.0, 0.0, 0.0};
   double min_gnss_sigma_xy_m = 0.03;
