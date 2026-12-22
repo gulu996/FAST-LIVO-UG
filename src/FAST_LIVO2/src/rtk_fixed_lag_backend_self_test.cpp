@@ -634,6 +634,144 @@ struct RtkFixedLagBackendSelfTestAccess {
               b.alignment_last_used_gnss_stamp_ns_ == 21,
           "startup outlier corrupted yaw or was recycled into the graph");
 
+    // 1) Stationary multipath startup height-jump flooding (300 bad points at
+    //    origin with +3.0 m Z jump) followed by 30 clean moving points over 18 m.
+    //    Spatial sampling must collapse the stationary cluster and preserve
+    //    zero GNSS conservation delta while locking onto the true transform.
+    {
+      RtkFixedLagBackend sm;
+      auto &sc = sm.config_;
+      sc.enable = false;
+      sc.save_results = false;
+      sc.save_text_log = false;
+      sc.alignment_min_pairs = 20;
+      sc.alignment_min_baseline_m = 15.0;
+      sc.alignment_max_rmse_m = 0.5;
+      sc.alignment_outlier_floor_m = 0.5;
+      sc.alignment_min_sample_distance_m = 0.30;
+      sc.alignment_max_pair_time_diff_s = 0.12;
+      sc.max_raw_odom_interpolation_gap_s = 0.35;
+      sc.raw_odom_buffer_seconds = 100.0;
+      sm.validateParameters();
+
+      const gtsam::Rot3 true_yaw = gtsam::Rot3::Rz(1.1);
+      const gtsam::Point3 true_trans(100.0, -50.0, -164.5);
+      gtsam::Vector3 sigmas(0.05, 0.05, 0.08);
+
+      double t = 10.0;
+      for (int i = 0; i < 300; ++i, t += 0.1) {
+        const gtsam::Point3 odom_p(0.0, 0.0, 0.0);
+        sm.raw_odom_buffer_.push_back(
+            {ros::Time(t), gtsam::Pose3(gtsam::Rot3(), odom_p)});
+        RtkFixedLagBackend::GnssMeasurement m;
+        m.stamp = ros::Time(t);
+        m.position = true_yaw.rotate(odom_p) + true_trans +
+                     gtsam::Point3(0.4, -0.3, 3.0);
+        m.sigmas = m.reported_sigmas = sigmas;
+        m.raw_quality = fast_livo::GnssStatus::RTK_FIXED;
+        sm.pending_alignment_gnss_.push_back(m);
+        ++sm.gnss_received_;
+      }
+      for (int i = 1; i <= 35; ++i, t += 0.2) {
+        const gtsam::Point3 odom_p(0.6 * i, 0.1 * i, 0.02 * i);
+        sm.raw_odom_buffer_.push_back(
+            {ros::Time(t), gtsam::Pose3(gtsam::Rot3(), odom_p)});
+        RtkFixedLagBackend::GnssMeasurement m;
+        m.stamp = ros::Time(t);
+        m.position = true_yaw.rotate(odom_p) + true_trans;
+        m.sigmas = m.reported_sigmas = sigmas;
+        m.raw_quality = fast_livo::GnssStatus::RTK_FIXED;
+        sm.pending_alignment_gnss_.push_back(m);
+        ++sm.gnss_received_;
+        sm.tryCollectAlignmentPairs();
+        if (sm.alignment_.valid) break;
+      }
+      check(sm.alignment_.valid,
+            "spatial sampling failed to recover from stationary multipath jump");
+      check(std::abs(sm.alignment_.yaw_rad - 1.1) < 1e-6 &&
+                (sm.alignment_.translation - true_trans).norm() < 1e-5,
+            "stationary multipath startup corrupted recovered 4-DoF alignment");
+      check(sm.gnssConservationDelta() == 0,
+            "stationary alignment skipping broke GNSS conservation accounting");
+    }
+
+    // 2) Stationary clean origin + 1 distant multipath outlier must NOT align.
+    {
+      RtkFixedLagBackend deg;
+      auto &dc = deg.config_;
+      dc.enable = false;
+      dc.save_results = false;
+      dc.save_text_log = false;
+      dc.alignment_min_pairs = 20;
+      dc.alignment_min_baseline_m = 15.0;
+      dc.alignment_max_rmse_m = 0.5;
+      dc.alignment_outlier_floor_m = 0.5;
+      dc.alignment_min_sample_distance_m = 0.30;
+      dc.raw_odom_buffer_seconds = 100.0;
+      deg.validateParameters();
+
+      double t = 10.0;
+      for (int i = 0; i < 100; ++i, t += 0.1) {
+        deg.raw_odom_buffer_.push_back(
+            {ros::Time(t), gtsam::Pose3(gtsam::Rot3(), gtsam::Point3(0, 0, 0))});
+        RtkFixedLagBackend::GnssMeasurement m;
+        m.stamp = ros::Time(t);
+        m.position = gtsam::Point3(10.0, 20.0, 30.0);
+        m.sigmas = m.reported_sigmas = gtsam::Vector3::Constant(0.05);
+        m.raw_quality = fast_livo::GnssStatus::RTK_FIXED;
+        deg.pending_alignment_gnss_.push_back(m);
+        ++deg.gnss_received_;
+      }
+      deg.raw_odom_buffer_.push_back(
+          {ros::Time(t), gtsam::Pose3(gtsam::Rot3(), gtsam::Point3(25.0, 0.0, 0.0))});
+      RtkFixedLagBackend::GnssMeasurement far;
+      far.stamp = ros::Time(t);
+      far.position = gtsam::Point3(35.0, 24.0, 34.0);
+      far.sigmas = far.reported_sigmas = gtsam::Vector3::Constant(0.05);
+      far.raw_quality = fast_livo::GnssStatus::RTK_FIXED;
+      deg.pending_alignment_gnss_.push_back(far);
+      ++deg.gnss_received_;
+      deg.tryCollectAlignmentPairs();
+      check(!deg.alignment_.valid && deg.alignment_pairs_.size() == 2,
+            "stationary origin + 1 distant outlier falsely triggered alignment");
+    }
+
+    // 3) >60% multipath transit (45 bad pairs) followed by 25 clean pairs over
+    //    18 m: single-pass OLS+median fails, deterministic 2-point 4-DoF
+    //    consensus must recover the exact clean transform.
+    {
+      RtkFixedLagBackend heavy;
+      auto &hc = heavy.config_;
+      hc.enable = false;
+      hc.save_results = false;
+      hc.save_text_log = false;
+      hc.alignment_min_pairs = 20;
+      hc.alignment_min_baseline_m = 15.0;
+      hc.alignment_max_rmse_m = 0.5;
+      hc.alignment_outlier_floor_m = 0.5;
+      heavy.validateParameters();
+
+      const gtsam::Rot3 true_yaw = gtsam::Rot3::Rz(-0.7);
+      const gtsam::Point3 true_trans(-200.0, 300.0, -50.0);
+      for (int i = 0; i < 45; ++i) {
+        const gtsam::Point3 p(0.5 * i, 0.2 * std::sin(i * 0.3), 0.0);
+        const gtsam::Point3 mp(2.5 + 0.05 * i, -1.8, 4.5 + 0.1 * (i % 5));
+        heavy.alignment_pairs_.push_back(
+            {p, true_yaw.rotate(p) + true_trans + mp, i + 1});
+      }
+      for (int i = 0; i < 25; ++i) {
+        const gtsam::Point3 p(25.0 + 0.75 * i, 10.0 + 0.1 * i, 5.0 + 0.05 * i);
+        heavy.alignment_pairs_.push_back(
+            {p, true_yaw.rotate(p) + true_trans, 100 + i});
+      }
+      check(heavy.tryFinishAlignment(),
+            "deterministic 4-DoF consensus failed under >60% multipath outliers");
+      check(heavy.alignment_.pair_count == 25 &&
+                std::abs(heavy.alignment_.yaw_rad - (-0.7)) < 1e-6 &&
+                (heavy.alignment_.translation - true_trans).norm() < 1e-5,
+            "4-DoF consensus alignment corrupted by >60% multipath transit");
+    }
+
     RtkFixedLagBackend::GnssMeasurement fix;
     fix.raw_quality = fast_livo::GnssStatus::RTK_FIXED;
     fix.covariance_authoritative = true;

@@ -51,6 +51,8 @@ constexpr char kNoActiveGraphState[] = "NO_ACTIVE_GRAPH_STATE";
 constexpr char kAlignmentTransitionTooOld[] =
     "GNSS_ALIGNMENT_TRANSITION_TOO_OLD";
 constexpr char kAlignmentReset[] = "GNSS_ALIGNMENT_RESET";
+constexpr char kAlignmentStationarySkipped[] =
+    "GNSS_ALIGNMENT_STATIONARY_SKIPPED";
 constexpr char kUwbInvalid[] = "INVALID";
 constexpr char kUwbUnknownAnchor[] = "UNKNOWN_ANCHOR";
 constexpr char kUwbAnchorFiltered[] = "ANCHOR_FILTERED";
@@ -501,6 +503,9 @@ void RtkFixedLagBackend::loadParameters(ros::NodeHandle &nh) {
                config_.gnss_limit_factor_rate, config_.gnss_limit_factor_rate);
   params.param("alignment_outlier_floor_m",
                config_.alignment_outlier_floor_m, config_.alignment_outlier_floor_m);
+  params.param("alignment_min_sample_distance_m",
+               config_.alignment_min_sample_distance_m,
+               config_.alignment_min_sample_distance_m);
   params.param("gnss_node_min_interval_s",
                config_.gnss_node_min_interval_s,
                config_.gnss_node_min_interval_s);
@@ -825,7 +830,8 @@ void RtkFixedLagBackend::validateParameters() const {
         throw std::invalid_argument("GNSS noise, intervals and gates must be finite and positive");
     }
     for (double value : {config_.gnss_multipath_sigma_xy_m, config_.gnss_multipath_sigma_z_m,
-                         config_.alignment_outlier_floor_m}) {
+                         config_.alignment_outlier_floor_m,
+                         config_.alignment_min_sample_distance_m}) {
       if (!std::isfinite(value) || value < 0.0)
         throw std::invalid_argument("GNSS floors must be finite and nonnegative");
     }
@@ -1146,6 +1152,143 @@ AlignmentResult RtkFixedLagBackend::estimateSe2Alignment(
       std::sqrt(squared_error_sum / static_cast<double>(pairs.size()));
   result.valid = true;
   return result;
+}
+
+AlignmentResult RtkFixedLagBackend::estimateRobustSe2Consensus(
+    const std::vector<AlignmentPair> &pairs,
+    std::size_t min_pairs,
+    double min_baseline_m,
+    double inlier_threshold_m) {
+  AlignmentResult empty;
+  if (pairs.size() < min_pairs || min_pairs < 2 ||
+      !std::isfinite(min_baseline_m) || min_baseline_m <= 0.0 ||
+      !std::isfinite(inlier_threshold_m) || inlier_threshold_m <= 0.0) {
+    return empty;
+  }
+
+  constexpr std::size_t kMaxSeedIndices = 80;
+  std::vector<std::size_t> seeds;
+  if (pairs.size() <= kMaxSeedIndices) {
+    seeds.resize(pairs.size());
+    for (std::size_t i = 0; i < pairs.size(); ++i) seeds[i] = i;
+  } else {
+    seeds.reserve(kMaxSeedIndices);
+    for (std::size_t k = 0; k < kMaxSeedIndices; ++k) {
+      const std::size_t idx =
+          (k * (pairs.size() - 1)) / (kMaxSeedIndices - 1);
+      if (seeds.empty() || seeds.back() != idx) seeds.push_back(idx);
+    }
+  }
+
+  const double min_seed_baseline_m = std::max(1.0, 0.5 * min_baseline_m);
+  const double geom_tol_m = std::max(0.5, 2.0 * inlier_threshold_m);
+  const double thresh_sq = inlier_threshold_m * inlier_threshold_m;
+
+  std::size_t best_count = 0;
+  double best_msac_score = -1.0;
+  double best_yaw = 0.0;
+  gtsam::Point3 best_translation(0.0, 0.0, 0.0);
+
+  for (std::size_t ii = 0; ii < seeds.size(); ++ii) {
+    const AlignmentPair &pi = pairs[seeds[ii]];
+    for (std::size_t jj = ii + 1; jj < seeds.size(); ++jj) {
+      const AlignmentPair &pj = pairs[seeds[jj]];
+      const gtsam::Point3 da = pj.odom_position - pi.odom_position;
+      const gtsam::Point3 db = pj.enu_position - pi.enu_position;
+      const double la2 = std::hypot(da.x(), da.y());
+      if (la2 < min_seed_baseline_m) continue;
+      const double lb2 = std::hypot(db.x(), db.y());
+      if (std::fabs(la2 - lb2) > geom_tol_m ||
+          std::fabs(da.z() - db.z()) > geom_tol_m) {
+        continue;
+      }
+
+      const double yaw =
+          std::atan2(db.y(), db.x()) - std::atan2(da.y(), da.x());
+      const double c = std::cos(yaw);
+      const double s = std::sin(yaw);
+      const gtsam::Point3 ti(
+          pi.enu_position.x() - (c * pi.odom_position.x() - s * pi.odom_position.y()),
+          pi.enu_position.y() - (s * pi.odom_position.x() + c * pi.odom_position.y()),
+          pi.enu_position.z() - pi.odom_position.z());
+      const gtsam::Point3 tj(
+          pj.enu_position.x() - (c * pj.odom_position.x() - s * pj.odom_position.y()),
+          pj.enu_position.y() - (s * pj.odom_position.x() + c * pj.odom_position.y()),
+          pj.enu_position.z() - pj.odom_position.z());
+      const gtsam::Point3 trans = 0.5 * (ti + tj);
+
+      std::size_t count = 0;
+      double msac_score = 0.0;
+      for (const AlignmentPair &p : pairs) {
+        const double ex =
+            (c * p.odom_position.x() - s * p.odom_position.y() + trans.x()) -
+            p.enu_position.x();
+        const double ey =
+            (s * p.odom_position.x() + c * p.odom_position.y() + trans.y()) -
+            p.enu_position.y();
+        const double ez =
+            (p.odom_position.z() + trans.z()) - p.enu_position.z();
+        const double d2 = ex * ex + ey * ey + ez * ez;
+        if (d2 <= thresh_sq) {
+          ++count;
+          msac_score += 1.0 - d2 / thresh_sq;
+        }
+      }
+      if (count >= min_pairs &&
+          (msac_score > best_msac_score + 1e-12 ||
+           (std::fabs(msac_score - best_msac_score) <= 1e-12 &&
+            count > best_count))) {
+        best_count = count;
+        best_msac_score = msac_score;
+        best_yaw = yaw;
+        best_translation = trans;
+      }
+    }
+  }
+
+  if (best_count < min_pairs) return empty;
+
+  const auto collect_inliers = [&](double yaw, const gtsam::Point3 &trans) {
+    const double c = std::cos(yaw);
+    const double s = std::sin(yaw);
+    std::vector<AlignmentPair> inliers;
+    inliers.reserve(pairs.size());
+    for (const AlignmentPair &p : pairs) {
+      const double ex =
+          (c * p.odom_position.x() - s * p.odom_position.y() + trans.x()) -
+          p.enu_position.x();
+      const double ey =
+          (s * p.odom_position.x() + c * p.odom_position.y() + trans.y()) -
+          p.enu_position.y();
+      const double ez =
+          (p.odom_position.z() + trans.z()) - p.enu_position.z();
+      if (ex * ex + ey * ey + ez * ez <= thresh_sq) inliers.push_back(p);
+    }
+    return inliers;
+  };
+
+  std::vector<AlignmentPair> inliers =
+      collect_inliers(best_yaw, best_translation);
+  AlignmentResult refit = estimateSe2Alignment(inliers);
+  if (!refit.valid || refit.pair_count < min_pairs ||
+      refit.baseline_m < min_baseline_m) {
+    return empty;
+  }
+
+  // One polish pass using the refitted 4-DoF transform.
+  std::vector<AlignmentPair> polished =
+      collect_inliers(refit.yaw_rad, refit.translation);
+  if (polished.size() >= min_pairs) {
+    AlignmentResult refit2 = estimateSe2Alignment(polished);
+    if (refit2.valid && refit2.pair_count >= min_pairs &&
+        refit2.baseline_m >= min_baseline_m &&
+        (refit2.pair_count > refit.pair_count ||
+         (refit2.pair_count == refit.pair_count &&
+          refit2.rmse_m < refit.rmse_m))) {
+      refit = refit2;
+    }
+  }
+  return refit;
 }
 
 bool RtkFixedLagBackend::shouldCreateKeyframe(
@@ -1979,9 +2122,19 @@ void RtkFixedLagBackend::tryCollectAlignmentPairs() {
 
     const std::int64_t measurement_stamp_ns =
         stampNanoseconds(measurement->stamp);
+    const gtsam::Point3 odom_antenna_position =
+        raw_pose.transformFrom(config_.antenna_lever_arm_body_m);
+    if (config_.alignment_min_sample_distance_m > 0.0 &&
+        !alignment_pairs_.empty() &&
+        (odom_antenna_position - alignment_pairs_.back().odom_position).norm() <
+            config_.alignment_min_sample_distance_m) {
+      rejectGnss(kAlignmentStationarySkipped, 0.0, 0.0, &measurement->stamp);
+      last_processed_gnss_stamp_ns_ = measurement_stamp_ns;
+      measurement = pending_alignment_gnss_.erase(measurement);
+      continue;
+    }
     alignment_pairs_.push_back(AlignmentPair{
-        raw_pose.transformFrom(config_.antenna_lever_arm_body_m),
-        measurement->position, measurement_stamp_ns});
+        odom_antenna_position, measurement->position, measurement_stamp_ns});
     ++alignment_gnss_used_;
     alignment_last_used_gnss_stamp_ns_ = measurement_stamp_ns;
     last_processed_gnss_stamp_ns_ = measurement_stamp_ns;
@@ -2112,6 +2265,26 @@ bool RtkFixedLagBackend::tryFinishAlignment() {
       if (residual(pair) <= cutoff) inliers.push_back(pair);
     if (inliers.size() != alignment_pairs_.size())
       candidate = estimateSe2Alignment(inliers);
+  }
+  const std::size_t min_pairs =
+      static_cast<std::size_t>(config_.alignment_min_pairs);
+  const bool fast_path_ready =
+      candidate.valid && candidate.pair_count >= min_pairs &&
+      candidate.baseline_m >= config_.alignment_min_baseline_m &&
+      candidate.rmse_m <= config_.alignment_max_rmse_m;
+  if (!fast_path_ready && config_.alignment_outlier_floor_m > 0.0 &&
+      alignment_pairs_.size() >= min_pairs) {
+    const double consensus_thresh_m =
+        std::max(config_.alignment_outlier_floor_m,
+                 1.2 * config_.alignment_max_rmse_m);
+    const AlignmentResult consensus = estimateRobustSe2Consensus(
+        alignment_pairs_, min_pairs, config_.alignment_min_baseline_m,
+        consensus_thresh_m);
+    if (consensus.valid && consensus.pair_count >= min_pairs &&
+        consensus.baseline_m >= config_.alignment_min_baseline_m &&
+        (!candidate.valid || consensus.rmse_m < candidate.rmse_m)) {
+      candidate = consensus;
+    }
   }
   alignment_ = candidate;
   if (!candidate.valid ||

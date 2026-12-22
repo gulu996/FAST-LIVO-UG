@@ -130,6 +130,7 @@ struct BackendConfig {
   double gnss_degraded_floor_scale = 1.0;
   bool gnss_limit_factor_rate = false;
   double alignment_outlier_floor_m = 0.0;
+  double alignment_min_sample_distance_m = 0.0;
   double gnss_node_min_interval_s = 0.20;
   int max_active_states = 300;
   int alignment_min_pairs = 20;
@@ -221,6 +222,11 @@ class RtkFixedLagBackend {
 
   static AlignmentResult estimateSe2Alignment(
       const std::vector<AlignmentPair> &pairs);
+  static AlignmentResult estimateRobustSe2Consensus(
+      const std::vector<AlignmentPair> &pairs,
+      std::size_t min_pairs,
+      double min_baseline_m,
+      double inlier_threshold_m);
   static bool shouldCreateKeyframe(const gtsam::Pose3 &previous,
                                    const gtsam::Pose3 &current,
                                    double interval_s,

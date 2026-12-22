@@ -165,7 +165,7 @@ runtime_guard:
 
 uav:
   imu_rate_odom: false
-  gravity_align_en: false
+  gravity_align_en: true
 
 gnss_fusion:
   enable: true

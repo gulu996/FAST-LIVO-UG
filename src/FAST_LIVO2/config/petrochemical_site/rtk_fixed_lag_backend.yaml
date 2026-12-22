@@ -49,8 +49,11 @@ rtk_backend:
 
   alignment_min_pairs: 20
   alignment_min_baseline_m: 15.0
-  alignment_max_pair_time_diff_s: 0.05
+  # 5 Hz LiDAR (0.20 s) vs 10 Hz GNSS (0.10 s) half-period is 0.10 s.
+  alignment_max_pair_time_diff_s: 0.12
   alignment_max_rmse_m: 0.5
+  # Spatial displacement sampling prevents stationary multipath flooding.
+  alignment_min_sample_distance_m: 0.30
 
   # sensor_extrinsics.yaml: body/IMU origin -> GNSS antenna phase center, FLU.
   antenna_lever_arm_body_m: [-0.094, -0.076, 0.136]
